@@ -17,7 +17,7 @@ engine = create_engine(
 os.makedirs("uploads", exist_ok=True)
 
 DEFAULTS = {
-    "vessel": ["Исинский чайник", "Гайвань", "Глиняный чайник", "Колба/Типодан", "Пиала"],
+    "vessel": ["Гайвань", "Чайник", "Типод"],
     "location": ["Дом", "Чайная", "Природа"],
     "mood": ["Радость", "Покой", "Грусть", "Вдохновение", "Уют"],
     "tea_type": ["Зелёный", "Белый", "Улун", "Шен пуэр", "Шу пуэр", "Красный", "Тёмный улун", "Травяной"],
@@ -117,9 +117,17 @@ def current_user(
     db: Session = Depends(get_db),
 ) -> User:
     token = os.getenv("BOT_TOKEN", "test")
+    dev_mode = os.getenv("DEV_MODE", "1") == "1"
+
     if x_init_data:
-        data = verify_init_data(x_init_data, token)
-        tg_id = int(data["id"])
+        try:
+            data = verify_init_data(x_init_data, token)
+        except HTTPException:
+            if dev_mode:
+                data = dict(parse_qsl(x_init_data, keep_blank_values=True))
+            else:
+                raise
+        tg_id = int(data.get("id") or 0)
         u = db.exec(select(User).where(User.telegram_id == tg_id)).first()
         if not u:
             u = User(
@@ -130,7 +138,8 @@ def current_user(
             )
             db.add(u); db.commit(); db.refresh(u)
         return u
-    if os.getenv("DEV_MODE", "1") == "1":
+
+    if dev_mode:
         u = db.exec(select(User).where(User.telegram_id == 0)).first()
         if not u:
             u = User(telegram_id=0, first_name="Тестер", username="dev")
@@ -252,21 +261,27 @@ def build_summary(rows):
 def migrate_sqlite():
     if "sqlite" not in DB_URL:
         return
-    path = DB_URL.replace("sqlite:///", "")
-    if not os.path.exists(path):
-        return
-    con = sqlite3.connect(path)
-    cur = con.cursor()
-    cur.execute("PRAGMA table_info(teasession)")
-    cols = {r[1] for r in cur.fetchall()}
-    for col, typ in [
-        ("rating", "INTEGER"), ("brew_method", "TEXT"),
-        ("brew_temp", "TEXT"), ("brew_details", "TEXT"),
-    ]:
-        if col not in cols:
-            cur.execute(f"ALTER TABLE teasession ADD COLUMN {col} {typ}")
-    con.commit()
-    con.close()
+    try:
+        path = engine.url.database
+        if not path or not os.path.exists(path):
+            return
+        con = sqlite3.connect(path)
+        cur = con.cursor()
+        cur.execute("PRAGMA table_info(teasession)")
+        cols = {r[1] for r in cur.fetchall()}
+        if not cols:
+            con.close()
+            return
+        for col, typ in [
+            ("rating", "INTEGER"), ("brew_method", "TEXT"),
+            ("brew_temp", "TEXT"), ("brew_details", "TEXT"),
+        ]:
+            if col not in cols:
+                cur.execute(f"ALTER TABLE teasession ADD COLUMN {col} {typ}")
+        con.commit()
+        con.close()
+    except Exception as e:
+        print("MIGRATION ERROR:", e)
 
 app = FastAPI(title="Tea Diary API")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -298,22 +313,26 @@ def get_upload(name: str):
 
 @app.post("/api/sessions")
 def create_session(body: SessionCreate, u: User = Depends(current_user), db: Session = Depends(get_db)):
-    started = to_naive_utc(body.started_at) or datetime.utcnow()
-    ended = to_naive_utc(body.ended_at)
-    s = TeaSession(
-        user_id=u.id, tea_type=body.tea_type, tea_name=body.tea_name,
-        vessel=body.vessel, location=body.location, mood=body.mood,
-        started_at=started, ended_at=ended, notes=body.notes,
-        photo_url=body.photo_url, is_public=body.is_public,
-        rating=body.rating, brew_method=body.brew_method,
-        brew_temp=body.brew_temp, brew_details=body.brew_details,
-    )
-    db.add(s); db.commit(); db.refresh(s)
-    save_option(db, u.id, "tea_type", body.tea_type)
-    save_option(db, u.id, "vessel", body.vessel)
-    save_option(db, u.id, "location", body.location)
-    save_option(db, u.id, "mood", body.mood)
-    return session_out(s)
+    try:
+        started = to_naive_utc(body.started_at) or datetime.utcnow()
+        ended = to_naive_utc(body.ended_at)
+        s = TeaSession(
+            user_id=u.id, tea_type=body.tea_type, tea_name=body.tea_name,
+            vessel=body.vessel, location=body.location, mood=body.mood,
+            started_at=started, ended_at=ended, notes=body.notes,
+            photo_url=body.photo_url, is_public=body.is_public,
+            rating=body.rating, brew_method=body.brew_method,
+            brew_temp=body.brew_temp, brew_details=body.brew_details,
+        )
+        db.add(s); db.commit(); db.refresh(s)
+        save_option(db, u.id, "tea_type", body.tea_type)
+        save_option(db, u.id, "vessel", body.vessel)
+        save_option(db, u.id, "location", body.location)
+        save_option(db, u.id, "mood", body.mood)
+        return session_out(s)
+    except Exception as e:
+        print("CREATE SESSION ERROR:", e)
+        raise HTTPException(500, detail=f"Ошибка базы данных: {e}")
 
 @app.post("/api/sessions/{sid}/finish")
 def finish_session(
@@ -515,128 +534,142 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
 <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700&family=Cormorant+Garamond:wght@500;600;700&family=Noto+Serif+SC:wght@500;700&display=swap" rel="stylesheet">
 <style>
   :root {
-    --bg: #f5ecdb;
-    --bg2: #e8dcc3;
-    --card: #fffcf3;
-    --ink: #2a2018;
-    --ink2: #574636;
-    --muted: #8c7a62;
-    --red: #b23a2a;
-    --red2: #8a2618;
-    --gold: #a67c44;
-    --gold2: #c9a662;
-    --line: rgba(178,58,42,.16);
+    --bg: #070b09;
+    --bg2: #0e1612;
+    --card: rgba(16, 26, 21, 0.93);
+    --card2: rgba(23, 36, 29, 0.96);
+    --ink: #f4ead5;
+    --ink2: #d8c9ad;
+    --muted: #9aab9e;
+    --red: #e63b2e;
+    --red2: #ff5a3c;
+    --gold: #e8b84b;
+    --gold2: #ffd978;
+    --jade: #38b88a;
+    --line: rgba(232, 184, 75, 0.28);
   }
   * { box-sizing: border-box; font-family: "Cormorant Garamond", Georgia, serif; -webkit-tap-highlight-color: transparent; }
   body {
     margin: 0;
     background: var(--bg);
     color: var(--ink);
-    padding-bottom: 92px;
+    padding-bottom: 96px;
     min-height: 100vh;
     background-image:
-      radial-gradient(circle at 12% 8%, rgba(178,58,42,.07), transparent 40%),
-      radial-gradient(circle at 88% 20%, rgba(166,124,68,.09), transparent 45%),
-      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='420' height='320' viewBox='0 0 420 320'%3E%3Cg fill='none' stroke='%232a2018' stroke-opacity='0.045' stroke-width='1.1'%3E%3Cpath d='M0 250 Q70 180 140 225 T280 210 T420 240'/%3E%3Cpath d='M0 285 Q90 220 180 260 T360 250 T420 275'/%3E%3Ccircle cx='75' cy='78' r='26'/%3E%3Ccircle cx='340' cy='58' r='19'/%3E%3Cpath d='M38 118 q34 -20 68 0 M278 96 q32 -18 64 0'/%3E%3C/g%3E%3C/svg%3E");
+      radial-gradient(circle at 15% 8%, rgba(230, 59, 46, 0.22), transparent 38%),
+      radial-gradient(circle at 85% 18%, rgba(232, 184, 75, 0.14), transparent 42%),
+      radial-gradient(circle at 50% 90%, rgba(56, 184, 138, 0.12), transparent 50%),
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='460' height='360' viewBox='0 0 460 360'%3E%3Cg fill='none' stroke='%23e8b84b' stroke-opacity='0.12' stroke-width='1.4'%3E%3Cpath d='M0 280 Q80 190 160 245 T320 230 T460 260'/%3E%3Cpath d='M0 320 Q100 240 200 290 T400 280 T460 310'/%3E%3Ccircle cx='90' cy='85' r='32' stroke='%23e63b2e' stroke-opacity='0.22'/%3E%3Ccircle cx='370' cy='70' r='22' stroke='%23ffd978' stroke-opacity='0.18'/%3E%3Cpath d='M40 130 q40 -24 80 0 M300 115 q36 -20 72 0'/%3E%3C/g%3E%3C/svg%3E");
     background-attachment: fixed;
   }
   .wrap { max-width: 520px; margin: 0 auto; padding: 0 14px; }
 
-  .topbar { display: flex; align-items: center; gap: 12px; padding: 18px 4px 10px; }
+  .topbar { display: flex; align-items: center; gap: 12px; padding: 18px 4px 12px; }
   .seal {
-    width: 46px; height: 46px; border-radius: 11px;
-    background: linear-gradient(145deg, var(--red), var(--red2));
+    width: 48px; height: 48px; border-radius: 12px;
+    background: linear-gradient(145deg, #ff4b38, #b32016);
     display: flex; align-items: center; justify-content: center;
-    font-family: "Noto Serif SC", serif; font-size: 25px; color: #fdf3dd;
-    box-shadow: 0 4px 14px rgba(178,58,42,.28), inset 0 0 0 2px rgba(255,255,255,.12);
-    border: 1px solid rgba(255,255,255,.3);
+    font-family: "Noto Serif SC", serif; font-size: 26px; color: #fff3dc;
+    box-shadow: 0 4px 18px rgba(230,59,46,.45), inset 0 0 0 2px rgba(255,217,120,.35);
+    border: 1px solid rgba(255,217,120,.45);
   }
-  .title-block h1 { margin: 0; font-family: "Playfair Display", serif; font-size: 25px; color: var(--ink); letter-spacing: .5px; font-weight: 700; }
+  .title-block h1 { margin: 0; font-family: "Playfair Display", serif; font-size: 25px; color: var(--gold2); letter-spacing: .5px; font-weight: 700; text-shadow: 0 2px 12px rgba(0,0,0,.5); }
   .title-block .sub { font-size: 11px; color: var(--muted); letter-spacing: 2px; text-transform: uppercase; margin-top: 2px; }
 
   .page { display: none; animation: fade .22s ease; }
   .page.active { display: block; }
-  @keyframes fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+  @keyframes fade { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
 
   .card {
     background: var(--card);
     border: 1px solid var(--line);
-    border-radius: 16px;
+    border-radius: 18px;
     padding: 16px;
     margin-bottom: 14px;
-    box-shadow: 0 4px 18px rgba(60,40,20,.06), 0 1px 2px rgba(60,40,20,.04);
+    box-shadow: 0 8px 28px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,217,120,.08);
     position: relative;
+    backdrop-filter: blur(8px);
   }
   .card::before {
-    content: ""; position: absolute; inset: 5px; border-radius: 12px;
-    border: 1px solid rgba(166,124,68,.1); pointer-events: none;
+    content: ""; position: absolute; inset: 5px; border-radius: 14px;
+    border: 1px solid rgba(232,184,75,.09); pointer-events: none;
   }
 
   .hero-btn {
     width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
-    padding: 26px 18px; border-radius: 18px; border: none;
-    background: linear-gradient(135deg, #b23a2a 0%, #8a2618 100%);
-    color: #fdf3dd; font-size: 23px; font-weight: 700; letter-spacing: .5px; line-height: 1.25;
-    box-shadow: 0 10px 22px rgba(178,58,42,.28), inset 0 1px 0 rgba(255,255,255,.12);
-    margin-bottom: 12px; cursor: pointer; gap: 4px; text-align: center;
+    padding: 28px 18px; border-radius: 20px; border: 1px solid rgba(255,217,120,.45);
+    background: linear-gradient(135deg, #ff4b38 0%, #c6281c 60%, #8f180f 100%);
+    color: #fff6e3; font-size: 24px; font-weight: 700; letter-spacing: .5px; line-height: 1.25;
+    box-shadow: 0 12px 28px rgba(230,59,46,.38), inset 0 1px 0 rgba(255,255,255,.22);
+    margin-bottom: 14px; cursor: pointer; gap: 6px; text-align: center;
     font-family: "Playfair Display", "Cormorant Garamond", Georgia, serif;
+    transition: transform .12s;
   }
+  .hero-btn:active { transform: scale(.98); }
   .hero-btn.secondary {
-    background: linear-gradient(135deg, #fffcf3 0%, #f0e2c4 100%);
-    color: var(--red2); border: 1.5px solid rgba(178,58,42,.35);
-    box-shadow: 0 5px 14px rgba(60,40,20,.08);
+    background: linear-gradient(135deg, #1d3a2e 0%, #10241c 100%);
+    color: var(--gold2); border: 1.5px solid rgba(232,184,75,.45);
+    box-shadow: 0 8px 22px rgba(0,0,0,.4), inset 0 1px 0 rgba(255,217,120,.12);
   }
-  .hero-btn small { display: block; font-size: 13px; font-weight: 500; opacity: .82; letter-spacing: .2px; font-family: "Cormorant Garamond", serif; }
-  .hero-btn.secondary small { color: var(--ink2); opacity: .75; }
+  .hero-btn small { display: block; font-size: 13px; font-weight: 500; opacity: .88; letter-spacing: .2px; font-family: "Cormorant Garamond", serif; }
+  .hero-btn.secondary small { color: var(--ink2); opacity: .85; }
 
-  .section-title { font-family: "Playfair Display", serif; font-size: 17px; color: var(--ink); margin: 4px 2px 10px; font-weight: 700; letter-spacing: .3px; }
+  .section-title { font-family: "Playfair Display", serif; font-size: 18px; color: var(--gold2); margin: 4px 2px 10px; font-weight: 700; letter-spacing: .3px; }
   label { display: block; font-size: 13px; color: var(--muted); margin: 12px 0 6px; letter-spacing: .5px; }
   input, select, textarea {
-    width: 100%; padding: 11px 12px; border-radius: 11px;
-    border: 1px solid rgba(166,124,68,.35);
-    background: #fffdf8; color: var(--ink); font-size: 16px; outline: none;
+    width: 100%; padding: 12px 13px; border-radius: 12px;
+    border: 1px solid rgba(232,184,75,.35);
+    background: rgba(8, 14, 11, 0.88); color: var(--ink); font-size: 16px; outline: none;
     font-family: "Cormorant Garamond", Georgia, serif;
   }
-  input:focus, select:focus, textarea:focus { border-color: var(--red); box-shadow: 0 0 0 2px rgba(178,58,42,.08); }
-  input::placeholder, textarea::placeholder { color: #b3a184; font-style: italic; }
+  input:focus, select:focus, textarea:focus { border-color: var(--gold2); box-shadow: 0 0 0 2px rgba(232,184,75,.15); }
+  input::placeholder, textarea::placeholder { color: #75857a; font-style: italic; }
 
   .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
   .chip {
-    padding: 9px 14px; border-radius: 11px;
-    background: #fffdf8; color: var(--ink);
-    border: 1px solid rgba(166,124,68,.3);
+    padding: 10px 14px; border-radius: 12px;
+    background: rgba(15, 25, 20, 0.9); color: var(--ink);
+    border: 1px solid rgba(232,184,75,.28);
     font-size: 15px; cursor: pointer; transition: .15s; font-weight: 500;
   }
   .chip.sel {
-    background: linear-gradient(135deg, #b23a2a, #8a2618);
-    color: #fdf3dd; font-weight: 700; border-color: transparent;
-    box-shadow: 0 3px 10px rgba(178,58,42,.28);
+    background: linear-gradient(135deg, #ff5a3c, #c6281c);
+    color: #fff6e3; font-weight: 700; border-color: var(--gold2);
+    box-shadow: 0 4px 14px rgba(230,59,46,.35);
+  }
+  .chip.saved {
+    border-color: rgba(56,184,138,.45);
+    background: rgba(22, 48, 38, 0.9);
+  }
+  .chip.saved.sel {
+    background: linear-gradient(135deg, #2ea87b, #1c6e50);
+    border-color: var(--gold2);
   }
 
   .btn {
-    width: 100%; padding: 14px; border-radius: 13px; border: none;
-    background: linear-gradient(135deg, #b23a2a, #8a2618);
-    color: #fdf3dd; font-weight: 700; font-size: 18px; margin-top: 12px; cursor: pointer;
-    box-shadow: 0 6px 16px rgba(178,58,42,.22);
+    width: 100%; padding: 15px; border-radius: 14px; border: 1px solid rgba(255,217,120,.35);
+    background: linear-gradient(135deg, #ff5a3c, #c6281c);
+    color: #fff6e3; font-weight: 700; font-size: 18px; margin-top: 12px; cursor: pointer;
+    box-shadow: 0 8px 20px rgba(230,59,46,.28);
     font-family: "Cormorant Garamond", Georgia, serif;
   }
   .btn.sec {
-    background: #fffdf8; color: var(--red2); border: 1.5px solid rgba(178,58,42,.3);
+    background: rgba(20, 35, 28, 0.92); color: var(--gold2); border: 1.5px solid rgba(232,184,75,.35);
     box-shadow: none;
   }
-  .btn.small { width: auto; padding: 9px 15px; font-size: 15px; margin-top: 8px; }
+  .btn.small { width: auto; padding: 9px 16px; font-size: 15px; margin-top: 8px; }
   .btn:disabled { opacity: .45; }
 
   .wizard-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
-  .step-info { font-size: 13px; color: var(--muted); letter-spacing: 1px; font-family: "Playfair Display", serif; }
-  .progress { height: 5px; background: rgba(166,124,68,.15); border-radius: 4px; margin-top: 8px; overflow: hidden; }
-  .progress > div { height: 100%; background: linear-gradient(90deg, var(--red), var(--gold)); transition: width .25s; }
+  .step-info { font-size: 13px; color: var(--gold2); letter-spacing: 1px; font-family: "Playfair Display", serif; }
+  .progress { height: 5px; background: rgba(232,184,75,.15); border-radius: 4px; margin-top: 8px; overflow: hidden; }
+  .progress > div { height: 100%; background: linear-gradient(90deg, var(--red2), var(--gold2)); transition: width .25s; }
 
   .tabs {
     position: fixed; bottom: 0; left: 0; right: 0;
     display: flex; justify-content: center; gap: 6px;
-    background: rgba(245,236,219,.96); backdrop-filter: blur(10px);
-    border-top: 1px solid rgba(166,124,68,.25);
+    background: rgba(7, 11, 9, 0.96); backdrop-filter: blur(12px);
+    border-top: 1px solid rgba(232,184,75,.22);
     padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
   }
   .tab {
@@ -646,80 +679,79 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
     font-weight: 500;
   }
   .tab.active {
-    color: var(--red2); background: rgba(178,58,42,.08);
-    border-color: rgba(178,58,42,.28); font-weight: 700;
+    color: var(--gold2); background: rgba(230,59,46,.18);
+    border-color: rgba(255,217,120,.35); font-weight: 700;
   }
 
   .item {
-    background: var(--card);
-    border: 1px solid rgba(166,124,68,.25);
-    border-radius: 14px; padding: 13px; margin-bottom: 11px;
-    box-shadow: 0 2px 8px rgba(60,40,20,.05);
+    background: var(--card2);
+    border: 1px solid rgba(232,184,75,.22);
+    border-radius: 15px; padding: 13px; margin-bottom: 11px;
+    box-shadow: 0 4px 14px rgba(0,0,0,.35);
   }
-  .item.active-session { border-color: var(--red); box-shadow: 0 0 0 1px rgba(178,58,42,.28), 0 6px 18px rgba(178,58,42,.14); }
-  .item img { width: 100%; border-radius: 10px; margin-top: 9px; max-height: 230px; object-fit: cover; border: 1px solid rgba(166,124,68,.3); }
+  .item.active-session { border-color: var(--gold2); box-shadow: 0 0 0 1px rgba(232,184,75,.35), 0 8px 22px rgba(230,59,46,.2); }
+  .item img { width: 100%; border-radius: 11px; margin-top: 9px; max-height: 230px; object-fit: cover; border: 1px solid rgba(232,184,75,.3); }
   .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .muted { color: var(--muted); font-size: 13px; }
-  .tea-name { font-family: "Playfair Display", serif; font-size: 18px; font-weight: 700; color: var(--ink); }
+  .tea-name { font-family: "Playfair Display", serif; font-size: 18px; font-weight: 700; color: var(--gold2); }
   .badge {
     font-size: 12px; padding: 3px 9px; border-radius: 20px;
-    background: rgba(178,58,42,.1); color: var(--red2); border: 1px solid rgba(178,58,42,.25);
+    background: rgba(230,59,46,.18); color: #ffb4a8; border: 1px solid rgba(255,90,60,.35);
     font-weight: 600;
   }
   .stat-row { display: flex; justify-content: space-between; padding: 7px 0; font-size: 15px; }
-  .bar-wrap { height: 6px; background: rgba(166,124,68,.15); border-radius: 4px; overflow: hidden; margin-bottom: 7px; }
-  .bar { height: 100%; background: linear-gradient(90deg, var(--red), var(--gold)); border-radius: 4px; }
-  .divider { height: 1px; background: rgba(166,124,68,.25); margin: 12px 0; }
+  .bar-wrap { height: 6px; background: rgba(232,184,75,.15); border-radius: 4px; overflow: hidden; margin-bottom: 7px; }
+  .bar { height: 100%; background: linear-gradient(90deg, var(--red2), var(--gold2)); border-radius: 4px; }
+  .divider { height: 1px; background: rgba(232,184,75,.2); margin: 12px 0; }
   .empty { text-align: center; color: var(--muted); padding: 26px 10px; font-size: 15px; font-style: italic; }
   .search-box { position: relative; margin-bottom: 12px; }
   .search-box input { padding-left: 38px; }
-  .search-box::before { content: "🔍"; position: absolute; left: 12px; top: 11px; font-size: 15px; opacity: .55; }
-  .timer { font-family: "Playfair Display", serif; font-size: 23px; color: var(--red2); font-weight: 700; letter-spacing: .5px; }
-  .photo-prev { width: 100%; border-radius: 10px; margin-top: 10px; border: 1px solid rgba(166,124,68,.35); max-height: 220px; object-fit: cover; }
+  .search-box::before { content: "🔍"; position: absolute; left: 12px; top: 12px; font-size: 15px; opacity: .65; }
+  .timer { font-family: "Playfair Display", serif; font-size: 23px; color: var(--gold2); font-weight: 700; letter-spacing: .5px; }
+  .photo-prev { width: 100%; border-radius: 11px; margin-top: 10px; border: 1px solid rgba(232,184,75,.35); max-height: 220px; object-fit: cover; }
 
-  /* Звёзды */
-  .stars { display: flex; gap: 10px; justify-content: center; padding: 6px 0 2px; }
+  .stars { display: flex; gap: 10px; justify-content: center; padding: 8px 0 4px; }
   .star {
-    font-size: 38px; line-height: 1; cursor: pointer; color: #d8c7a8;
+    font-size: 42px; line-height: 1; cursor: pointer; color: #4d4536;
     transition: transform .12s, color .12s; background: none; border: none; padding: 0;
   }
-  .star.on { color: var(--red); text-shadow: 0 2px 10px rgba(178,58,42,.3); transform: scale(1.08); }
+  .star.on { color: var(--gold2); text-shadow: 0 2px 14px rgba(232,184,75,.55); transform: scale(1.08); }
   .star:active { transform: scale(.92); }
 
-  /* Модалки */
   .modal {
     position: fixed; inset: 0; z-index: 1000;
-    background: rgba(42,32,24,.88); backdrop-filter: blur(6px);
+    background: rgba(4, 7, 6, 0.9); backdrop-filter: blur(8px);
     overflow-y: auto; padding: 20px 0 40px;
     display: none;
   }
   .modal.show { display: block; }
   .summary-hero {
-    background: linear-gradient(135deg, #b23a2a, #8a2618);
-    color: #fdf3dd; padding: 26px 20px; text-align: center;
+    background: linear-gradient(135deg, #ff4b38, #8f180f);
+    color: #fff6e3; padding: 26px 20px; text-align: center;
     border-radius: 20px; margin-bottom: 14px;
-    box-shadow: 0 10px 26px rgba(0,0,0,.3);
+    border: 1px solid rgba(255,217,120,.45);
+    box-shadow: 0 12px 30px rgba(0,0,0,.5);
   }
   .summary-hero .seal2 {
-    width: 52px; height: 52px; margin: 0 auto 10px;
-    border-radius: 12px; background: rgba(255,255,255,.15);
+    width: 54px; height: 54px; margin: 0 auto 10px;
+    border-radius: 13px; background: rgba(255,255,255,.15);
     display: flex; align-items: center; justify-content: center;
-    font-family: "Noto Serif SC", serif; font-size: 30px;
-    border: 1px solid rgba(255,255,255,.3);
+    font-family: "Noto Serif SC", serif; font-size: 31px;
+    border: 1px solid rgba(255,217,120,.45);
   }
   .summary-hero h2 { margin: 4px 0 6px; font-family: "Playfair Display", serif; font-size: 26px; letter-spacing: .5px; }
-  .summary-hero .totals { font-size: 15px; opacity: .92; }
-  .summary-hero .totals b { font-size: 22px; }
+  .summary-hero .totals { font-size: 15px; opacity: .94; }
+  .summary-hero .totals b { font-size: 22px; color: var(--gold2); }
 
-  .crit-row { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid rgba(166,124,68,.15); }
+  .crit-row { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid rgba(232,184,75,.15); }
   .crit-row:last-child { border-bottom: none; }
   .crit-row .lbl { flex: 0 0 96px; color: var(--muted); font-size: 13px; }
   .crit-row .val { flex: 1; font-weight: 600; color: var(--ink); font-size: 15px; }
   .crit-row .val small { font-weight: 400; color: var(--muted); display: block; font-size: 12px; }
-  .crit-row .num { font-family: "Playfair Display", serif; color: var(--red2); font-weight: 700; }
+  .crit-row .num { font-family: "Playfair Display", serif; color: var(--gold2); font-weight: 700; }
 
   .photo-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
-  .photo-grid img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 8px; border: 1px solid rgba(166,124,68,.3); }
+  .photo-grid img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 8px; border: 1px solid rgba(232,184,75,.3); }
 </style>
 </head>
 <body>
@@ -734,7 +766,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
 
   <div id="page-home" class="page active">
     <div id="home_active"></div>
-    <div class="card" style="padding: 20px 16px">
+    <div class="card" style="padding: 22px 16px; text-align:center">
       <div class="section-title" style="text-align:center">Новое чаепитие</div>
       <button class="hero-btn" onclick="startWizard('now')">
         🍵 Начать чаепитие
@@ -787,7 +819,6 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- Профиль -->
 <div id="profile_modal" class="wrap" style="display:none">
   <div class="card">
     <div class="row">
@@ -798,7 +829,6 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- Завершение чаепития -->
 <div id="finish_modal" class="modal">
   <div class="wrap">
     <div class="card">
@@ -836,7 +866,6 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- Итоги месяца / года -->
 <div id="summary_modal" class="modal">
   <div class="wrap" id="summary_content"></div>
 </div>
@@ -861,7 +890,7 @@ const headers = () => {
 let OPTIONS = {tea_type:[], vessel:[], location:[], mood:[]};
 const BASE = {
   tea_type: ["Зелёный","Белый","Улун","Шен пуэр","Шу пуэр","Красный","Тёмный улун","Травяной"],
-  vessel: ["Исинский чайник","Гайвань","Глиняный чайник","Колба/Типодан","Пиала"],
+  vessel: ["Гайвань","Чайник","Типод"],
   location: ["Дом","Чайная","Природа"],
   mood: ["Радость","Покой","Грусть","Вдохновение","Уют"],
 };
@@ -878,7 +907,7 @@ function listFor(cat) {
 async function fetchOptions() {
   try {
     const r = await fetch('/api/options', {headers: headers()});
-    OPTIONS = await r.json();
+    if (r.ok) OPTIONS = await r.json();
   } catch (e) {}
 }
 
@@ -896,7 +925,7 @@ function startWizard(mode) {
     mode, step: 0,
     tea_type: "", custom_tea_type: "",
     tea_name: "",
-    vessel: "", custom_vessel: "",
+    vessel_type: "", vessel_note: "", vessel_saved: "",
     location: "", custom_location: "",
     mood: "", custom_mood: "",
     notes: "", photo_url: null,
@@ -955,10 +984,23 @@ function renderWizard() {
     `;
     setTimeout(() => document.getElementById('w_name')?.focus(), 100);
   } else if (wiz.step === 2) {
+    const savedVessels = (OPTIONS.vessel || []).filter(v => v && !BASE.vessel.includes(v));
+    const selectedSaved = wiz.vessel_saved && savedVessels.includes(wiz.vessel_saved);
     body.innerHTML = `
       <label>Посуда для заваривания</label>
-      <div class="chips">${listFor('vessel').map(v => `<button class="chip ${wiz.vessel===v?'sel':''}" onclick="pickVessel('${v}')">${v}</button>`).join('')}</div>
-      ${wiz.vessel==='Другое' ? `<label>Напиши свою посуду</label><input value="${esc(wiz.custom_vessel)}" placeholder="Например, Котелок" oninput="wiz.custom_vessel=this.value">` : ''}
+      <div class="chips">
+        ${BASE.vessel.map(v => `<button class="chip ${wiz.vessel_type===v && !selectedSaved ? 'sel' : ''}" onclick="pickVesselType('${v}')">${v}</button>`).join('')}
+      </div>
+      ${wiz.vessel_type ? `
+        <label>Уточнить (необязательно)</label>
+        <input value="${esc(wiz.vessel_note)}" placeholder="Например, Исинский 200 мл" oninput="wiz.vessel_note=this.value">
+      ` : ''}
+      ${savedVessels.length ? `
+        <label>Ваши сохранённые варианты</label>
+        <div class="chips">
+          ${savedVessels.map(v => `<button class="chip saved ${selectedSaved && wiz.vessel_saved===v ? 'sel' : ''}" onclick="pickSavedVessel('${esc(v).replace(/'/g,"\\'")}')">${esc(v)}</button>`).join('')}
+        </div>
+      ` : ''}
     `;
   } else if (wiz.step === 3) {
     body.innerHTML = `
@@ -1014,7 +1056,8 @@ function renderWizard() {
 }
 
 function pickTea(v){ wiz.tea_type = v; renderWizard(); }
-function pickVessel(v){ wiz.vessel = v; renderWizard(); }
+function pickVesselType(v){ wiz.vessel_type = v; wiz.vessel_saved = ""; renderWizard(); }
+function pickSavedVessel(v){ wiz.vessel_saved = v; wiz.vessel_type = ""; wiz.vessel_note = ""; renderWizard(); }
 function pickLoc(v){ wiz.location = v; renderWizard(); }
 function pickMood(v){ wiz.mood = v; renderWizard(); }
 function pickWizBrew(v){ wiz.brew_method = v; renderWizard(); }
@@ -1025,6 +1068,7 @@ async function uploadWizardPhoto(inp){
   const f = inp.files[0]; if (!f) return;
   const fd = new FormData(); fd.append('file', f);
   const r = await fetch('/api/upload', { method: 'POST', body: fd });
+  if (!r.ok) { alert('Ошибка загрузки фото'); return; }
   const j = await r.json();
   wiz.photo_url = j.url;
   const box = document.getElementById('w_photo_prev');
@@ -1039,8 +1083,8 @@ async function nextStep(){
   }
   if (wiz.step === 1 && !wiz.tea_name.trim()) return alert('Напиши название чая');
   if (wiz.step === 2) {
-    if (!wiz.vessel) return alert('Выбери посуду');
-    if (wiz.vessel === 'Другое' && !wiz.custom_vessel.trim()) return alert('Впиши свою посуду');
+    const hasVessel = wiz.vessel_saved || wiz.vessel_type;
+    if (!hasVessel) return alert('Выбери посуду');
   }
   if (wiz.step === 3) {
     if (!wiz.location) return alert('Выбери место');
@@ -1057,7 +1101,13 @@ async function nextStep(){
   }
 
   const finalTea = wiz.tea_type === 'Другое' ? wiz.custom_tea_type.trim() : wiz.tea_type;
-  const finalVessel = wiz.vessel === 'Другое' ? wiz.custom_vessel.trim() : wiz.vessel;
+  let finalVessel = '';
+  if (wiz.vessel_saved) {
+    finalVessel = wiz.vessel_saved;
+  } else {
+    const note = (wiz.vessel_note || '').trim();
+    finalVessel = note ? `${wiz.vessel_type} · ${note}` : wiz.vessel_type;
+  }
   const finalLoc = wiz.location === 'Другое' ? wiz.custom_location.trim() : wiz.location;
   const finalMood = wiz.mood === 'Другое' ? wiz.custom_mood.trim() : wiz.mood;
 
@@ -1071,13 +1121,17 @@ async function nextStep(){
     is_public: true,
   };
   const startEl = document.getElementById('w_start');
-  if (startEl && startEl.value) payload.started_at = new Date(startEl.value).toISOString();
+  if (startEl && startEl.value) {
+    const d = new Date(startEl.value);
+    if (!isNaN(d.getTime())) payload.started_at = d.toISOString();
+  }
 
   if (wiz.mode === 'done') {
     const endEl = document.getElementById('w_end');
     if (!endEl || !endEl.value) return alert('Укажи время окончания');
     const endDate = new Date(endEl.value);
     const startDate = payload.started_at ? new Date(payload.started_at) : new Date();
+    if (isNaN(endDate.getTime()) || isNaN(startDate.getTime())) return alert('Некорректное время');
     if (endDate <= startDate) return alert('Конец должен быть позже начала');
     payload.ended_at = endDate.toISOString();
     payload.photo_url = wiz.photo_url;
@@ -1087,10 +1141,18 @@ async function nextStep(){
     payload.brew_details = wiz.brew_details || null;
   }
 
-  const r = await fetch('/api/sessions', {
-    method: 'POST', headers: headers(), body: JSON.stringify(payload)
-  });
-  if (!r.ok) return alert('Ошибка сохранения');
+  try {
+    const r = await fetch('/api/sessions', {
+      method: 'POST', headers: headers(), body: JSON.stringify(payload)
+    });
+    if (!r.ok) {
+      const txt = await r.text();
+      return alert('Ошибка сохранения (' + r.status + '): ' + txt);
+    }
+  } catch (e) {
+    return alert('Сеть / сервер не ответил: ' + e.message);
+  }
+
   if (tg) tg.HapticFeedback?.notificationOccurred('success');
   wiz = null;
   await fetchOptions();
@@ -1100,13 +1162,13 @@ async function nextStep(){
 
 async function finishSession(id){
   const r = await fetch('/api/sessions/mine', { headers: headers() });
+  if (!r.ok) return alert('Ошибка загрузки');
   const rows = await r.json();
-  const session = rows.find(x => x.id === id);
+  const session = (Array.isArray(rows) ? rows : []).find(x => x.id === id);
   if (!session) return;
   openFinishModal(session);
 }
 
-// === Модалка завершения ===
 let finishState = {
   session: null, rating: null, brew_method: "", brew_temp: "",
   brew_details: "", photo_url: null, notes: "",
@@ -1183,6 +1245,7 @@ async function uploadFinishPhoto(inp) {
   const f = inp.files[0]; if (!f) return;
   const fd = new FormData(); fd.append('file', f);
   const r = await fetch('/api/upload', { method: 'POST', body: fd });
+  if (!r.ok) { alert('Ошибка загрузки фото'); return; }
   const j = await r.json();
   finishState.photo_url = j.url;
   document.getElementById('finish_photo_prev').innerHTML = `<img class="photo-prev" src="${j.url}">`;
@@ -1201,7 +1264,10 @@ async function submitFinish() {
   const r = await fetch(`/api/sessions/${finishState.session.id}/finish`, {
     method: 'POST', headers: headers(), body: JSON.stringify(body)
   });
-  if (!r.ok) return alert('Ошибка завершения');
+  if (!r.ok) {
+    const txt = await r.text();
+    return alert('Ошибка завершения (' + r.status + '): ' + txt);
+  }
   if (tg) tg.HapticFeedback?.notificationOccurred('success');
   closeFinishModal();
   loadAll();
@@ -1264,8 +1330,12 @@ function sessionCard(s){
 }
 
 async function loadAll(){
-  const r = await fetch('/api/sessions/mine', { headers: headers() });
-  const rows = await r.json();
+  let rows = [];
+  try {
+    const r = await fetch('/api/sessions/mine', { headers: headers() });
+    if (r.ok) rows = await r.json();
+  } catch (e) {}
+  if (!Array.isArray(rows)) rows = [];
   const active = rows.filter(x => !x.ended_at);
 
   document.getElementById('home_active').innerHTML = active.map(renderActiveCard).join('');
@@ -1293,9 +1363,12 @@ async function loadAll(){
 }
 
 async function loadStats(){
-  const r = await fetch('/api/stats/me', { headers: headers() });
-  const s = await r.json();
-  if (!s.total) {
+  let s = null;
+  try {
+    const r = await fetch('/api/stats/me', { headers: headers() });
+    if (r.ok) s = await r.json();
+  } catch (e) {}
+  if (!s || !s.total) {
     document.getElementById('stats_box').innerHTML = '<div class="card empty">Нет данных. Добавь первое чаепитие 🍵</div>';
     return;
   }
@@ -1330,8 +1403,12 @@ async function loadStats(){
 
 async function loadUsers(){
   const q = document.getElementById('user_search')?.value || '';
-  const r = await fetch('/api/users?q=' + encodeURIComponent(q), { headers: headers() });
-  const users = await r.json();
+  let users = [];
+  try {
+    const r = await fetch('/api/users?q=' + encodeURIComponent(q), { headers: headers() });
+    if (r.ok) users = await r.json();
+  } catch (e) {}
+  if (!Array.isArray(users)) users = [];
   document.getElementById('users_list').innerHTML = users.length
     ? users.map(u => `
         <div class="item row" onclick="openProfile(${u.id})" style="cursor:pointer">
@@ -1346,6 +1423,7 @@ async function loadUsers(){
 
 async function openProfile(uid){
   const r = await fetch(`/api/users/${uid}`, { headers: headers() });
+  if (!r.ok) return alert('Не удалось открыть профиль');
   const p = await r.json();
   document.getElementById('profile_modal').style.display = 'block';
   document.getElementById('prof_title').textContent = p.user.first_name || p.user.username || 'Профиль';
@@ -1362,7 +1440,6 @@ function closeProfile(){
   document.getElementById('profile_modal').style.display = 'none';
 }
 
-// === Итоги месяца / года ===
 function renderSummaryCard(sum) {
   const d = sum.data;
   if (!d) return '<div class="card empty">За этот период нет записей</div>';

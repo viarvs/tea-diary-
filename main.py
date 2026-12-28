@@ -961,7 +961,7 @@ function startWizard(mode) {
     mood: "", custom_mood: "",
     notes: "", photo_url: null,
     rating: null, brew_method: "", brew_temp: "", brew_details: "",
-    started_at: nowLocalInput(0),
+    started_at: mode === 'done' ? nowLocalInput(-30) : nowLocalInput(0),
     ended_at: nowLocalInput(0),
   };
   renderWizard();
@@ -989,7 +989,7 @@ function pickStar(prefix, val) {
   }
 }
 
-function renderMoodChips(containerId, currentMood, customMood, onPick, onCustomInput) {
+function renderMoodChips(containerId, currentMood, customMood, onPick) {
   const box = document.getElementById(containerId);
   const savedMoods = basePlusSaved('mood');
   const isCustomActive = currentMood === 'Другое';
@@ -1057,19 +1057,18 @@ function renderWizard() {
     if (wiz.mode === 'now') {
       body.innerHTML = `
         <label>Время начала</label>
-        <input type="datetime-local" id="w_start" value="${wiz.started_at}" onchange="wiz.started_at=this.value">
+        <input type="datetime-local" id="w_start" value="${wiz.started_at}" oninput="wiz.started_at=this.value" onchange="wiz.started_at=this.value">
         <div class="muted" style="margin-top:8px">Таймер запустится с этого времени. Настроение, оценку, способ заваривания, мысли и фото добавишь в самом конце — при завершении чаепития.</div>
       `;
     } else {
       body.innerHTML = `
         <label>Когда начал</label>
-        <input type="datetime-local" id="w_start" value="${wiz.started_at}" onchange="wiz.started_at=this.value">
+        <input type="datetime-local" id="w_start" value="${wiz.started_at}" oninput="wiz.started_at=this.value" onchange="wiz.started_at=this.value">
         <label>Когда закончил</label>
-        <input type="datetime-local" id="w_end" value="${wiz.ended_at}" onchange="wiz.ended_at=this.value">
+        <input type="datetime-local" id="w_end" value="${wiz.ended_at}" oninput="wiz.ended_at=this.value" onchange="wiz.ended_at=this.value">
       `;
     }
   } else if (wiz.step === 5) {
-    // Финальный шаг только для "done" — всё в конце
     body.innerHTML = `
       <label>Оценка чая</label>
       ${renderStars(wiz.rating, 'wiz_star')}
@@ -1108,8 +1107,8 @@ function renderWizard() {
 }
 
 function renderWizMood() {
-  if (!wiz || wiz.step !== 5 || wiz.mode !== 'done') return;
-  renderMoodChips('wiz_mood_chips', wiz.mood, wiz.custom_mood, 'pickWizMood', 'wiz_custom_mood');
+  if (!wiz || wiz.step !== 5) return;
+  renderMoodChips('wiz_mood_chips', wiz.mood, wiz.custom_mood, 'pickWizMood');
   const inp = document.getElementById('wiz_custom_mood');
   if (inp) inp.value = wiz.custom_mood || '';
 }
@@ -1153,6 +1152,12 @@ async function nextStep(){
     if (!wiz.location) return alert('Выбери место');
     if (wiz.location === 'Другое' && !wiz.custom_location.trim()) return alert('Впиши своё место');
   }
+  if (wiz.step === 4 && wiz.mode === 'done') {
+    const sInput = document.getElementById('w_start');
+    const eInput = document.getElementById('w_end');
+    if (sInput) wiz.started_at = sInput.value || wiz.started_at;
+    if (eInput) wiz.ended_at = eInput.value || wiz.ended_at;
+  }
 
   const total = wizTotalSteps();
   if (wiz.step < total - 1) {
@@ -1179,16 +1184,15 @@ async function nextStep(){
     mood: "",
     is_public: true,
   };
-  const startEl = document.getElementById('w_start');
-  if (startEl && startEl.value) {
-    const d = new Date(startEl.value);
+
+  if (wiz.started_at) {
+    const d = new Date(wiz.started_at);
     if (!isNaN(d.getTime())) payload.started_at = d.toISOString();
   }
 
   if (wiz.mode === 'done') {
-    const endEl = document.getElementById('w_end');
-    if (!endEl || !endEl.value) return alert('Укажи время окончания');
-    const endDate = new Date(endEl.value);
+    if (!wiz.ended_at) return alert('Укажи время окончания');
+    const endDate = new Date(wiz.ended_at);
     const startDate = payload.started_at ? new Date(payload.started_at) : new Date();
     if (isNaN(endDate.getTime()) || isNaN(startDate.getTime())) return alert('Некорректное время');
     if (endDate <= startDate) return alert('Конец должен быть позже начала');

@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, FileResponse
 from pydantic import BaseModel
 from sqlmodel import SQLModel, Field, Session, create_engine, select
+from sqlalchemy import DateTime
 import httpx, uvicorn
 
 DB_URL = os.getenv("DATABASE_URL", "sqlite:///tea.db")
@@ -40,9 +41,9 @@ class TeaSession(SQLModel, table=True):
     tea_name: str
     vessel: str
     location: str
-    mood: str
-    started_at: datetime
-    ended_at: Optional[datetime] = None
+    mood: str = Field(default="")
+    started_at: datetime = Field(sa_type=DateTime(timezone=False))
+    ended_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
     notes: Optional[str] = None
     photo_url: Optional[str] = None
     is_public: bool = True
@@ -62,7 +63,7 @@ class SessionCreate(BaseModel):
     tea_name: str
     vessel: str
     location: str
-    mood: str
+    mood: Optional[str] = ""
     started_at: Optional[datetime] = None
     ended_at: Optional[datetime] = None
     notes: Optional[str] = None
@@ -75,6 +76,7 @@ class SessionCreate(BaseModel):
 
 class FinishSessionBody(BaseModel):
     rating: Optional[int] = None
+    mood: Optional[str] = None
     brew_method: Optional[str] = None
     brew_temp: Optional[str] = None
     brew_details: Optional[str] = None
@@ -167,7 +169,7 @@ def session_out(s: TeaSession):
     return {
         "id": s.id, "user_id": s.user_id, "tea_type": s.tea_type,
         "tea_name": s.tea_name, "vessel": s.vessel, "location": s.location,
-        "mood": s.mood, "started_at": iso_utc(s.started_at),
+        "mood": s.mood or "", "started_at": iso_utc(s.started_at),
         "ended_at": iso_utc(s.ended_at), "duration_seconds": dur,
         "notes": s.notes, "photo_url": s.photo_url, "is_public": s.is_public,
         "rating": s.rating, "brew_method": s.brew_method,
@@ -318,7 +320,7 @@ def create_session(body: SessionCreate, u: User = Depends(current_user), db: Ses
         ended = to_naive_utc(body.ended_at)
         s = TeaSession(
             user_id=u.id, tea_type=body.tea_type, tea_name=body.tea_name,
-            vessel=body.vessel, location=body.location, mood=body.mood,
+            vessel=body.vessel, location=body.location, mood=body.mood or "",
             started_at=started, ended_at=ended, notes=body.notes,
             photo_url=body.photo_url, is_public=body.is_public,
             rating=body.rating, brew_method=body.brew_method,
@@ -328,7 +330,8 @@ def create_session(body: SessionCreate, u: User = Depends(current_user), db: Ses
         save_option(db, u.id, "tea_type", body.tea_type)
         save_option(db, u.id, "vessel", body.vessel)
         save_option(db, u.id, "location", body.location)
-        save_option(db, u.id, "mood", body.mood)
+        if body.mood:
+            save_option(db, u.id, "mood", body.mood)
         return session_out(s)
     except Exception as e:
         print("CREATE SESSION ERROR:", e)
@@ -346,12 +349,21 @@ def finish_session(
         raise HTTPException(404)
     s.ended_at = to_naive_utc(body.ended_at) if (body and body.ended_at) else datetime.utcnow()
     if body:
-        if body.rating is not None: s.rating = body.rating
-        if body.brew_method: s.brew_method = body.brew_method
-        if body.brew_temp is not None: s.brew_temp = body.brew_temp
-        if body.brew_details is not None: s.brew_details = body.brew_details
-        if body.notes is not None: s.notes = body.notes
-        if body.photo_url: s.photo_url = body.photo_url
+        if body.rating is not None:
+            s.rating = body.rating
+        if body.mood is not None and body.mood.strip():
+            s.mood = body.mood.strip()
+            save_option(db, u.id, "mood", s.mood)
+        if body.brew_method:
+            s.brew_method = body.brew_method
+        if body.brew_temp is not None:
+            s.brew_temp = body.brew_temp
+        if body.brew_details is not None:
+            s.brew_details = body.brew_details
+        if body.notes is not None:
+            s.notes = body.notes
+        if body.photo_url:
+            s.photo_url = body.photo_url
     db.add(s); db.commit(); db.refresh(s)
     return session_out(s)
 
@@ -806,10 +818,10 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   <div id="page-wizard" class="page">
     <div class="card">
       <div class="wizard-top">
-        <div class="step-info" id="wiz_step_info">Шаг 1 из 6</div>
+        <div class="step-info" id="wiz_step_info">Шаг 1 из 5</div>
         <button class="btn sec small" onclick="cancelWizard()">✕ Закрыть</button>
       </div>
-      <div class="progress"><div id="wiz_progress" style="width:16%"></div></div>
+      <div class="progress"><div id="wiz_progress" style="width:20%"></div></div>
       <div id="wiz_body" style="margin-top:6px"></div>
       <div style="display:flex; gap:10px; margin-top:14px">
         <button id="wiz_back" class="btn sec" onclick="prevStep()">← Назад</button>
@@ -841,6 +853,13 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
       <label>Оценка чая</label>
       <div class="stars" id="finish_stars"></div>
 
+      <label>Настроение</label>
+      <div class="chips" id="finish_mood_chips"></div>
+      <div id="finish_custom_mood_box" style="display:none">
+        <label>Своё настроение</label>
+        <input id="finish_custom_mood" placeholder="Например, Ностальгия" oninput="finishState.custom_mood=this.value">
+      </div>
+
       <label>Способ заваривания</label>
       <div class="chips" id="finish_brew_chips"></div>
 
@@ -854,8 +873,8 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
         <textarea id="finish_brew_details" rows="2" placeholder="Количество проливов / время настаивания..."></textarea>
       </div>
 
-      <label>Заметка о вкусе</label>
-      <textarea id="finish_notes" rows="2" placeholder="Аромат, вкус, послевкусие..."></textarea>
+      <label>Мысли после чаепития</label>
+      <textarea id="finish_notes" rows="3" placeholder="Короткая заметка: вкус, послевкусие, мысли..."></textarea>
 
       <label>Фото чаепития</label>
       <input type="file" accept="image/*" onchange="uploadFinishPhoto(this)">
@@ -903,6 +922,14 @@ function listFor(cat) {
   result.push('Другое');
   return result;
 }
+function basePlusSaved(cat) {
+  const result = [...BASE[cat]];
+  const seen = new Set(BASE[cat]);
+  (OPTIONS[cat] || []).forEach(v => {
+    if (!seen.has(v) && v !== 'Другое') { result.push(v); seen.add(v); }
+  });
+  return result;
+}
 
 async function fetchOptions() {
   try {
@@ -918,6 +945,10 @@ function nowLocalInput(offsetMin = 0) {
   const d = new Date(Date.now() + offsetMin * 60000);
   const pad = n => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function wizTotalSteps() {
+  return wiz && wiz.mode === 'done' ? 6 : 5;
 }
 
 function startWizard(mode) {
@@ -958,23 +989,37 @@ function pickStar(prefix, val) {
   }
 }
 
+function renderMoodChips(containerId, currentMood, customMood, onPick, onCustomInput) {
+  const box = document.getElementById(containerId);
+  const savedMoods = basePlusSaved('mood');
+  const isCustomActive = currentMood === 'Другое';
+  box.innerHTML = savedMoods.map(m =>
+    `<button type="button" class="chip ${currentMood===m?'sel':''}" onclick="${onPick}('${esc(m).replace(/'/g,"\\'")}')">${esc(m)}</button>`
+  ).join('') + `<button type="button" class="chip ${isCustomActive?'sel':''}" onclick="${onPick}('Другое')">Другое</button>`;
+  const customBox = document.getElementById(containerId.replace('_chips', '_custom_box'));
+  if (customBox) {
+    customBox.style.display = isCustomActive ? 'block' : 'none';
+  }
+}
+
 function renderWizard() {
   if (!wiz) return;
-  const total = 6;
+  const total = wizTotalSteps();
   document.getElementById('wiz_step_info').textContent = `Шаг ${wiz.step + 1} из ${total}`;
   document.getElementById('wiz_progress').style.width = `${((wiz.step + 1) / total) * 100}%`;
   const body = document.getElementById('wiz_body');
   const back = document.getElementById('wiz_back');
   const next = document.getElementById('wiz_next');
   back.style.visibility = wiz.step === 0 ? 'hidden' : 'visible';
-  next.textContent = wiz.step === total - 1
+  const isLast = wiz.step === total - 1;
+  next.textContent = isLast
     ? (wiz.mode === 'now' ? '🍵 Начать чаепитие' : '✓ Сохранить чаепитие')
     : 'Далее →';
 
   if (wiz.step === 0) {
     body.innerHTML = `
       <label>Выбери тип чая</label>
-      <div class="chips">${listFor('tea_type').map(t => `<button class="chip ${wiz.tea_type===t?'sel':''}" onclick="pickTea('${t}')">${t}</button>`).join('')}</div>
+      <div class="chips">${listFor('tea_type').map(t => `<button class="chip ${wiz.tea_type===t?'sel':''}" onclick="pickTea('${esc(t).replace(/'/g,"\\'")}')">${esc(t)}</button>`).join('')}</div>
       ${wiz.tea_type==='Другое' ? `<label>Напиши свой тип</label><input id="w_custom_tea" value="${esc(wiz.custom_tea_type)}" placeholder="Например, Габа" oninput="wiz.custom_tea_type=this.value">` : ''}
     `;
   } else if (wiz.step === 1) {
@@ -993,7 +1038,7 @@ function renderWizard() {
       </div>
       ${wiz.vessel_type ? `
         <label>Уточнить (необязательно)</label>
-        <input value="${esc(wiz.vessel_note)}" placeholder="Например, Исинский 200 мл" oninput="wiz.vessel_note=this.value">
+        <input value="${esc(wiz.vessel_note)}" placeholder="Например, Исинский 130 мл" oninput="wiz.vessel_note=this.value">
       ` : ''}
       ${savedVessels.length ? `
         <label>Ваши сохранённые варианты</label>
@@ -1005,23 +1050,15 @@ function renderWizard() {
   } else if (wiz.step === 3) {
     body.innerHTML = `
       <label>Где пьёшь?</label>
-      <div class="chips">${listFor('location').map(l => `<button class="chip ${wiz.location===l?'sel':''}" onclick="pickLoc('${l}')">${l}</button>`).join('')}</div>
+      <div class="chips">${listFor('location').map(l => `<button class="chip ${wiz.location===l?'sel':''}" onclick="pickLoc('${esc(l).replace(/'/g,"\\'")}')">${esc(l)}</button>`).join('')}</div>
       ${wiz.location==='Другое' ? `<label>Напиши место</label><input value="${esc(wiz.custom_location)}" placeholder="Например, На балконе" oninput="wiz.custom_location=this.value">` : ''}
     `;
   } else if (wiz.step === 4) {
-    body.innerHTML = `
-      <label>Настроение</label>
-      <div class="chips">${listFor('mood').map(m => `<button class="chip ${wiz.mood===m?'sel':''}" onclick="pickMood('${m}')">${m}</button>`).join('')}</div>
-      ${wiz.mood==='Другое' ? `<label>Напиши настроение</label><input value="${esc(wiz.custom_mood)}" placeholder="Например, Ностальгия" oninput="wiz.custom_mood=this.value">` : ''}
-    `;
-  } else if (wiz.step === 5) {
     if (wiz.mode === 'now') {
       body.innerHTML = `
         <label>Время начала</label>
         <input type="datetime-local" id="w_start" value="${wiz.started_at}" onchange="wiz.started_at=this.value">
-        <div class="muted" style="margin-top:6px">Таймер запустится с этого времени. Оценку, способ заваривания и фото добавишь, когда будешь завершать чаепитие.</div>
-        <label>Заметка (необязательно)</label>
-        <textarea rows="2" placeholder="Мысли перед чаепитием..." oninput="wiz.notes=this.value">${esc(wiz.notes)}</textarea>
+        <div class="muted" style="margin-top:8px">Таймер запустится с этого времени. Настроение, оценку, способ заваривания, мысли и фото добавишь в самом конце — при завершении чаепития.</div>
       `;
     } else {
       body.innerHTML = `
@@ -1029,37 +1066,63 @@ function renderWizard() {
         <input type="datetime-local" id="w_start" value="${wiz.started_at}" onchange="wiz.started_at=this.value">
         <label>Когда закончил</label>
         <input type="datetime-local" id="w_end" value="${wiz.ended_at}" onchange="wiz.ended_at=this.value">
-        <label>Оценка чая</label>
-        ${renderStars(wiz.rating, 'wiz_star')}
-        <label>Способ заваривания</label>
-        <div class="chips">
-          ${["Проливы","Настаивание","Варка"].map(m => `<button class="chip ${wiz.brew_method===m?'sel':''}" onclick="pickWizBrew('${m}')">${m}</button>`).join('')}
-        </div>
-        ${(wiz.brew_method==='Проливы' || wiz.brew_method==='Настаивание') ? `
-          <label>Температура воды</label>
-          <input value="${esc(wiz.brew_temp)}" placeholder="Например, 90°C" oninput="wiz.brew_temp=this.value">
-          <label>Детали (${wiz.brew_method === 'Проливы' ? 'проливы' : 'время настаивания'})</label>
-          <textarea rows="2" placeholder="${wiz.brew_method === 'Проливы' ? 'Сколько проливов, время...' : 'Сколько минут настаивал...'}" oninput="wiz.brew_details=this.value">${esc(wiz.brew_details)}</textarea>
-        ` : ''}
-        ${wiz.brew_method==='Варка' ? `
-          <label>Способ варки</label>
-          <textarea rows="2" placeholder="Опиши способ варки..." oninput="wiz.brew_details=this.value">${esc(wiz.brew_details)}</textarea>
-        ` : ''}
-        <label>Заметка о вкусе</label>
-        <textarea rows="2" placeholder="Аромат, вкус, послевкусие..." oninput="wiz.notes=this.value">${esc(wiz.notes)}</textarea>
-        <label>Фото</label>
-        <input type="file" accept="image/*" onchange="uploadWizardPhoto(this)">
-        <div id="w_photo_prev">${wiz.photo_url ? `<img class="photo-prev" src="${wiz.photo_url}">` : ''}</div>
       `;
     }
+  } else if (wiz.step === 5) {
+    // Финальный шаг только для "done" — всё в конце
+    body.innerHTML = `
+      <label>Оценка чая</label>
+      ${renderStars(wiz.rating, 'wiz_star')}
+
+      <label>Настроение</label>
+      <div class="chips" id="wiz_mood_chips"></div>
+      <div id="wiz_mood_custom_box" style="display:none">
+        <label>Своё настроение</label>
+        <input id="wiz_custom_mood" value="${esc(wiz.custom_mood)}" placeholder="Например, Ностальгия" oninput="wiz.custom_mood=this.value">
+      </div>
+
+      <label>Способ заваривания</label>
+      <div class="chips">
+        ${["Проливы","Настаивание","Варка"].map(m => `<button type="button" class="chip ${wiz.brew_method===m?'sel':''}" onclick="pickWizBrew('${m}')">${m}</button>`).join('')}
+      </div>
+      ${(wiz.brew_method==='Проливы' || wiz.brew_method==='Настаивание') ? `
+        <label>Температура воды</label>
+        <input value="${esc(wiz.brew_temp)}" placeholder="Например, 90°C" oninput="wiz.brew_temp=this.value">
+        <label>Детали (${wiz.brew_method === 'Проливы' ? 'проливы' : 'время настаивания'})</label>
+        <textarea rows="2" placeholder="${wiz.brew_method === 'Проливы' ? 'Сколько проливов, время...' : 'Сколько минут настаивал...'}" oninput="wiz.brew_details=this.value">${esc(wiz.brew_details)}</textarea>
+      ` : ''}
+      ${wiz.brew_method==='Варка' ? `
+        <label>Способ варки</label>
+        <textarea rows="2" placeholder="Опиши способ варки..." oninput="wiz.brew_details=this.value">${esc(wiz.brew_details)}</textarea>
+      ` : ''}
+
+      <label>Мысли после чаепития</label>
+      <textarea rows="3" placeholder="Короткая заметка: вкус, послевкусие, мысли..." oninput="wiz.notes=this.value">${esc(wiz.notes)}</textarea>
+
+      <label>Фото</label>
+      <input type="file" accept="image/*" onchange="uploadWizardPhoto(this)">
+      <div id="w_photo_prev">${wiz.photo_url ? `<img class="photo-prev" src="${wiz.photo_url}">` : ''}</div>
+    `;
+    renderWizMood();
   }
 }
 
+function renderWizMood() {
+  if (!wiz || wiz.step !== 5 || wiz.mode !== 'done') return;
+  renderMoodChips('wiz_mood_chips', wiz.mood, wiz.custom_mood, 'pickWizMood', 'wiz_custom_mood');
+  const inp = document.getElementById('wiz_custom_mood');
+  if (inp) inp.value = wiz.custom_mood || '';
+}
+
+function pickWizMood(v) {
+  wiz.mood = v;
+  if (v !== 'Другое') wiz.custom_mood = '';
+  renderWizard();
+}
 function pickTea(v){ wiz.tea_type = v; renderWizard(); }
 function pickVesselType(v){ wiz.vessel_type = v; wiz.vessel_saved = ""; renderWizard(); }
 function pickSavedVessel(v){ wiz.vessel_saved = v; wiz.vessel_type = ""; wiz.vessel_note = ""; renderWizard(); }
 function pickLoc(v){ wiz.location = v; renderWizard(); }
-function pickMood(v){ wiz.mood = v; renderWizard(); }
 function pickWizBrew(v){ wiz.brew_method = v; renderWizard(); }
 
 function prevStep(){ if (wiz && wiz.step > 0) { wiz.step--; renderWizard(); } }
@@ -1090,11 +1153,9 @@ async function nextStep(){
     if (!wiz.location) return alert('Выбери место');
     if (wiz.location === 'Другое' && !wiz.custom_location.trim()) return alert('Впиши своё место');
   }
-  if (wiz.step === 4) {
-    if (!wiz.mood) return alert('Выбери настроение');
-    if (wiz.mood === 'Другое' && !wiz.custom_mood.trim()) return alert('Впиши настроение');
-  }
-  if (wiz.step < 5) {
+
+  const total = wizTotalSteps();
+  if (wiz.step < total - 1) {
     wiz.step++;
     renderWizard();
     return;
@@ -1109,15 +1170,13 @@ async function nextStep(){
     finalVessel = note ? `${wiz.vessel_type} · ${note}` : wiz.vessel_type;
   }
   const finalLoc = wiz.location === 'Другое' ? wiz.custom_location.trim() : wiz.location;
-  const finalMood = wiz.mood === 'Другое' ? wiz.custom_mood.trim() : wiz.mood;
 
   const payload = {
     tea_type: finalTea,
     tea_name: wiz.tea_name.trim(),
     vessel: finalVessel,
     location: finalLoc,
-    mood: finalMood,
-    notes: wiz.notes.trim() || null,
+    mood: "",
     is_public: true,
   };
   const startEl = document.getElementById('w_start');
@@ -1133,12 +1192,18 @@ async function nextStep(){
     const startDate = payload.started_at ? new Date(payload.started_at) : new Date();
     if (isNaN(endDate.getTime()) || isNaN(startDate.getTime())) return alert('Некорректное время');
     if (endDate <= startDate) return alert('Конец должен быть позже начала');
+
+    if (wiz.mood === 'Другое' && !wiz.custom_mood.trim()) return alert('Впиши своё настроение');
+    const finalMood = wiz.mood === 'Другое' ? wiz.custom_mood.trim() : wiz.mood;
+
     payload.ended_at = endDate.toISOString();
     payload.photo_url = wiz.photo_url;
     payload.rating = wiz.rating;
     payload.brew_method = wiz.brew_method || null;
     payload.brew_temp = wiz.brew_temp || null;
     payload.brew_details = wiz.brew_details || null;
+    payload.notes = wiz.notes.trim() || null;
+    payload.mood = finalMood || "";
   }
 
   try {
@@ -1170,13 +1235,16 @@ async function finishSession(id){
 }
 
 let finishState = {
-  session: null, rating: null, brew_method: "", brew_temp: "",
-  brew_details: "", photo_url: null, notes: "",
+  session: null, rating: null, mood: "", custom_mood: "",
+  brew_method: "", brew_temp: "", brew_details: "",
+  photo_url: null, notes: "",
 };
 
 function openFinishModal(session) {
   finishState = {
     session, rating: session.rating || null,
+    mood: session.mood || "",
+    custom_mood: "",
     brew_method: session.brew_method || "",
     brew_temp: session.brew_temp || "",
     brew_details: session.brew_details || "",
@@ -1189,6 +1257,7 @@ function openFinishModal(session) {
   document.getElementById('finish_notes').value = finishState.notes || '';
   document.getElementById('finish_photo_prev').innerHTML = '';
   renderFinishStars();
+  renderFinishMood();
   renderFinishBrew();
   document.getElementById('finish_modal').classList.add('show');
 }
@@ -1208,6 +1277,25 @@ function renderFinishStars() {
     b.onclick = () => { finishState.rating = i; renderFinishStars(); };
     box.appendChild(b);
   }
+}
+
+function renderFinishMood() {
+  const box = document.getElementById('finish_mood_chips');
+  const savedMoods = basePlusSaved('mood');
+  const isCustom = finishState.mood === 'Другое';
+  box.innerHTML = savedMoods.map(m =>
+    `<button type="button" class="chip ${finishState.mood===m?'sel':''}" onclick="pickFinishMood('${esc(m).replace(/'/g,"\\'")}')">${esc(m)}</button>`
+  ).join('') + `<button type="button" class="chip ${isCustom?'sel':''}" onclick="pickFinishMood('Другое')">Другое</button>`;
+  const customBox = document.getElementById('finish_custom_mood_box');
+  customBox.style.display = isCustom ? 'block' : 'none';
+  const inp = document.getElementById('finish_custom_mood');
+  if (inp) inp.value = finishState.custom_mood || '';
+}
+
+function pickFinishMood(m) {
+  finishState.mood = m;
+  if (m !== 'Другое') finishState.custom_mood = '';
+  renderFinishMood();
 }
 
 function renderFinishBrew() {
@@ -1253,8 +1341,15 @@ async function uploadFinishPhoto(inp) {
 
 async function submitFinish() {
   if (!finishState.session) return;
+  let finalMood = finishState.mood;
+  if (finalMood === 'Другое') {
+    const cm = (document.getElementById('finish_custom_mood')?.value || '').trim();
+    if (!cm) return alert('Впиши своё настроение');
+    finalMood = cm;
+  }
   const body = {
     rating: finishState.rating,
+    mood: finalMood || null,
     brew_method: finishState.brew_method || null,
     brew_temp: document.getElementById('finish_brew_temp').value.trim() || null,
     brew_details: document.getElementById('finish_brew_details').value.trim() || null,
@@ -1270,6 +1365,7 @@ async function submitFinish() {
   }
   if (tg) tg.HapticFeedback?.notificationOccurred('success');
   closeFinishModal();
+  await fetchOptions();
   loadAll();
 }
 
@@ -1320,7 +1416,7 @@ function sessionCard(s){
         <div class="tea-name">${esc(s.tea_name)}${starsInline(s.rating)}</div>
         <span class="badge">${done ? fmtDur(s.duration_seconds) : '⏳ идёт'}</span>
       </div>
-      <div class="muted" style="margin-top:4px">${esc(s.tea_type)} · ${esc(s.vessel)} · ${esc(s.location)} · ${esc(s.mood)}</div>
+      <div class="muted" style="margin-top:4px">${esc(s.tea_type)} · ${esc(s.vessel)} · ${esc(s.location)}${s.mood ? ' · ' + esc(s.mood) : ''}</div>
       ${extra.length ? `<div class="muted" style="margin-top:2px">☕ ${esc(extra.join(' — '))}</div>` : ''}
       <div class="muted" style="margin-top:2px">${fmtTime(s.started_at)}${s.ended_at ? ' — ' + fmtTime(s.ended_at) : ''}</div>
       ${s.notes ? `<div style="margin-top:8px;font-size:15px;line-height:1.4">${esc(s.notes)}</div>` : ''}

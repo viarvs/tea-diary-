@@ -1,6 +1,6 @@
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional
-import os, hmac, hashlib, time, threading
+import os, hmac, hashlib, time, threading, sqlite3
 from urllib.parse import parse_qsl
 from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,9 +12,19 @@ import httpx, uvicorn
 DB_URL = os.getenv("DATABASE_URL", "sqlite:///tea.db")
 engine = create_engine(
     DB_URL,
-    connect_args={"check_same_thread": False} if "sqlite" in DB_URL else {}
+    connect_args={"check_same_thread": False} if "sqlite" in DB_URL else {},
 )
 os.makedirs("uploads", exist_ok=True)
+
+DEFAULTS = {
+    "vessel": ["Исинский чайник", "Гайвань", "Глиняный чайник", "Колба/Типодан", "Пиала"],
+    "location": ["Дом", "Чайная", "Природа"],
+    "mood": ["Радость", "Покой", "Грусть", "Вдохновение", "Уют"],
+    "tea_type": ["Зелёный", "Белый", "Улун", "Шен пуэр", "Шу пуэр", "Красный", "Тёмный улун", "Травяной"],
+}
+
+MONTHS_GEN = ["", "января", "февраля", "марта", "апреля", "мая", "июня",
+              "июля", "августа", "сентября", "октября", "ноября", "декабря"]
 
 class User(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -36,6 +46,16 @@ class TeaSession(SQLModel, table=True):
     notes: Optional[str] = None
     photo_url: Optional[str] = None
     is_public: bool = True
+    rating: Optional[int] = None
+    brew_method: Optional[str] = None
+    brew_temp: Optional[str] = None
+    brew_details: Optional[str] = None
+
+class CustomOption(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    user_id: int = Field(foreign_key="user.id", index=True)
+    category: str
+    value: str
 
 class SessionCreate(BaseModel):
     tea_type: str
@@ -48,6 +68,19 @@ class SessionCreate(BaseModel):
     notes: Optional[str] = None
     photo_url: Optional[str] = None
     is_public: bool = True
+    rating: Optional[int] = None
+    brew_method: Optional[str] = None
+    brew_temp: Optional[str] = None
+    brew_details: Optional[str] = None
+
+class FinishSessionBody(BaseModel):
+    rating: Optional[int] = None
+    brew_method: Optional[str] = None
+    brew_temp: Optional[str] = None
+    brew_details: Optional[str] = None
+    notes: Optional[str] = None
+    photo_url: Optional[str] = None
+    ended_at: Optional[datetime] = None
 
 def get_db():
     with Session(engine) as s:
@@ -105,32 +138,50 @@ def current_user(
         return u
     raise HTTPException(401, "Открой через Telegram")
 
+def save_option(db: Session, user_id: int, category: str, value: str):
+    v = (value or "").strip()
+    if not v or v == "Другое":
+        return
+    if v in DEFAULTS.get(category, []):
+        return
+    existing = db.exec(select(CustomOption).where(
+        CustomOption.user_id == user_id,
+        CustomOption.category == category,
+        CustomOption.value == v,
+    )).first()
+    if not existing:
+        db.add(CustomOption(user_id=user_id, category=category, value=v))
+        db.commit()
+
 def session_out(s: TeaSession):
     dur = int((s.ended_at - s.started_at).total_seconds()) if s.ended_at else None
     return {
         "id": s.id, "user_id": s.user_id, "tea_type": s.tea_type,
         "tea_name": s.tea_name, "vessel": s.vessel, "location": s.location,
         "mood": s.mood, "started_at": iso_utc(s.started_at),
-        "ended_at": iso_utc(s.ended_at),
-        "duration_seconds": dur, "notes": s.notes,
-        "photo_url": s.photo_url, "is_public": s.is_public,
+        "ended_at": iso_utc(s.ended_at), "duration_seconds": dur,
+        "notes": s.notes, "photo_url": s.photo_url, "is_public": s.is_public,
+        "rating": s.rating, "brew_method": s.brew_method,
+        "brew_temp": s.brew_temp, "brew_details": s.brew_details,
     }
 
 def calc_stats(rows):
     total = len(rows)
     if not total:
         return {
-            "total": 0, "avg_duration_seconds": None, "by_tea_type": {},
-            "by_tea_name": {}, "by_vessel": {}, "by_location": {},
-            "by_mood": {}, "by_hour": {}, "by_month": {}, "by_year": {},
+            "total": 0, "avg_duration_seconds": None, "avg_rating": None,
+            "by_tea_type": {}, "by_tea_name": {}, "by_vessel": {},
+            "by_location": {}, "by_mood": {}, "by_hour": {},
+            "by_month": {}, "by_year": {}, "by_brew_method": {},
         }
     def cnt(k):
         c = {}
         for s in rows:
-            v = getattr(s, k)
+            v = getattr(s, k) or "—"
             c[v] = c.get(v, 0) + 1
         return dict(sorted(c.items(), key=lambda x: -x[1]))
     durs = [int((s.ended_at - s.started_at).total_seconds()) for s in rows if s.ended_at]
+    ratings = [s.rating for s in rows if s.rating is not None]
     by_hour, by_month, by_year = {}, {}, {}
     for s in rows:
         h = f"{s.started_at.hour:02d}:00"
@@ -142,12 +193,80 @@ def calc_stats(rows):
     return {
         "total": total,
         "avg_duration_seconds": (sum(durs) / len(durs)) if durs else None,
+        "avg_rating": (sum(ratings) / len(ratings)) if ratings else None,
         "by_tea_type": cnt("tea_type"), "by_tea_name": cnt("tea_name"),
         "by_vessel": cnt("vessel"), "by_location": cnt("location"),
         "by_mood": cnt("mood"), "by_hour": dict(sorted(by_hour.items())),
         "by_month": dict(sorted(by_month.items())),
         "by_year": dict(sorted(by_year.items())),
+        "by_brew_method": cnt("brew_method"),
     }
+
+def build_summary(rows):
+    total = len(rows)
+    if not total:
+        return None
+    def cnt(k):
+        c = {}
+        for s in rows:
+            v = getattr(s, k) or "—"
+            c[v] = c.get(v, 0) + 1
+        return dict(sorted(c.items(), key=lambda x: -x[1]))
+    def most_least(obj):
+        if not obj:
+            return {"most": None, "least": None}
+        items = list(obj.items())
+        most = {"value": items[0][0], "count": items[0][1]}
+        least = {"value": items[-1][0], "count": items[-1][1]} if len(items) > 1 else None
+        return {"most": most, "least": least}
+    durs = [int((s.ended_at - s.started_at).total_seconds()) for s in rows if s.ended_at]
+    ratings = [s.rating for s in rows if s.rating is not None]
+    photos = [s.photo_url for s in rows if s.photo_url]
+    by_type = cnt("tea_type")
+    by_name = cnt("tea_name")
+    by_vessel = cnt("vessel")
+    by_loc = cnt("location")
+    by_mood = cnt("mood")
+    by_brew = cnt("brew_method")
+    by_hour = {}
+    for s in rows:
+        h = f"{s.started_at.hour:02d}:00"
+        by_hour[h] = by_hour.get(h, 0) + 1
+    by_hour = dict(sorted(by_hour.items()))
+    return {
+        "total": total,
+        "avg_duration_seconds": (sum(durs) / len(durs)) if durs else None,
+        "avg_rating": (sum(ratings) / len(ratings)) if ratings else None,
+        "criteria": [
+            {"label": "Тип чая", "all": by_type, **most_least(by_type)},
+            {"label": "Название", "all": by_name, **most_least(by_name)},
+            {"label": "Посуда", "all": by_vessel, **most_least(by_vessel)},
+            {"label": "Место", "all": by_loc, **most_least(by_loc)},
+            {"label": "Настроение", "all": by_mood, **most_least(by_mood)},
+            {"label": "Заваривание", "all": by_brew, **most_least(by_brew)},
+            {"label": "Время суток", "all": by_hour, **most_least(by_hour)},
+        ],
+        "photos": photos[:24],
+    }
+
+def migrate_sqlite():
+    if "sqlite" not in DB_URL:
+        return
+    path = DB_URL.replace("sqlite:///", "")
+    if not os.path.exists(path):
+        return
+    con = sqlite3.connect(path)
+    cur = con.cursor()
+    cur.execute("PRAGMA table_info(teasession)")
+    cols = {r[1] for r in cur.fetchall()}
+    for col, typ in [
+        ("rating", "INTEGER"), ("brew_method", "TEXT"),
+        ("brew_temp", "TEXT"), ("brew_details", "TEXT"),
+    ]:
+        if col not in cols:
+            cur.execute(f"ALTER TABLE teasession ADD COLUMN {col} {typ}")
+    con.commit()
+    con.close()
 
 app = FastAPI(title="Tea Diary API")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -155,6 +274,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 @app.on_event("startup")
 def on_start():
     SQLModel.metadata.create_all(engine)
+    migrate_sqlite()
 
 @app.get("/health")
 def health():
@@ -185,16 +305,34 @@ def create_session(body: SessionCreate, u: User = Depends(current_user), db: Ses
         vessel=body.vessel, location=body.location, mood=body.mood,
         started_at=started, ended_at=ended, notes=body.notes,
         photo_url=body.photo_url, is_public=body.is_public,
+        rating=body.rating, brew_method=body.brew_method,
+        brew_temp=body.brew_temp, brew_details=body.brew_details,
     )
     db.add(s); db.commit(); db.refresh(s)
+    save_option(db, u.id, "tea_type", body.tea_type)
+    save_option(db, u.id, "vessel", body.vessel)
+    save_option(db, u.id, "location", body.location)
+    save_option(db, u.id, "mood", body.mood)
     return session_out(s)
 
 @app.post("/api/sessions/{sid}/finish")
-def finish_session(sid: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+def finish_session(
+    sid: int,
+    body: Optional[FinishSessionBody] = None,
+    u: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
     s = db.get(TeaSession, sid)
     if not s or s.user_id != u.id:
         raise HTTPException(404)
-    s.ended_at = datetime.utcnow()
+    s.ended_at = to_naive_utc(body.ended_at) if (body and body.ended_at) else datetime.utcnow()
+    if body:
+        if body.rating is not None: s.rating = body.rating
+        if body.brew_method: s.brew_method = body.brew_method
+        if body.brew_temp is not None: s.brew_temp = body.brew_temp
+        if body.brew_details is not None: s.brew_details = body.brew_details
+        if body.notes is not None: s.notes = body.notes
+        if body.photo_url: s.photo_url = body.photo_url
     db.add(s); db.commit(); db.refresh(s)
     return session_out(s)
 
@@ -219,6 +357,15 @@ def my_stats(u: User = Depends(current_user), db: Session = Depends(get_db)):
     rows = db.exec(select(TeaSession).where(TeaSession.user_id == u.id)).all()
     return calc_stats(rows)
 
+@app.get("/api/options")
+def my_options(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    rows = db.exec(select(CustomOption).where(CustomOption.user_id == u.id)).all()
+    res = {"tea_type": [], "vessel": [], "location": [], "mood": []}
+    for r in rows:
+        if r.category in res:
+            res[r.category].append(r.value)
+    return res
+
 @app.get("/api/users")
 def list_users(q: Optional[str] = None, u: User = Depends(current_user), db: Session = Depends(get_db)):
     users = db.exec(select(User).where(User.id != u.id)).all()
@@ -232,7 +379,7 @@ def list_users(q: Optional[str] = None, u: User = Depends(current_user), db: Ses
         cnt = len(db.exec(
             select(TeaSession).where(
                 TeaSession.user_id == usr.id,
-                TeaSession.is_public == True
+                TeaSession.is_public == True,
             )
         ).all())
         res.append({
@@ -250,7 +397,7 @@ def user_profile(uid: int, u: User = Depends(current_user), db: Session = Depend
     rows = db.exec(
         select(TeaSession).where(
             TeaSession.user_id == uid,
-            TeaSession.is_public == True
+            TeaSession.is_public == True,
         ).order_by(TeaSession.started_at.desc())
     ).all()
     return {
@@ -260,6 +407,61 @@ def user_profile(uid: int, u: User = Depends(current_user), db: Session = Depend
         },
         "sessions": [session_out(s) for s in rows],
         "stats": calc_stats(rows),
+    }
+
+def _period_rows(db, user_id, year, month=None):
+    start = datetime(year, month or 1, 1)
+    if month:
+        end = datetime(year + 1, 1, 1) if month == 12 else datetime(year, month + 1, 1)
+    else:
+        end = datetime(year + 1, 1, 1)
+    return db.exec(
+        select(TeaSession).where(
+            TeaSession.user_id == user_id,
+            TeaSession.started_at >= start,
+            TeaSession.started_at < end,
+        ).order_by(TeaSession.started_at.desc())
+    ).all()
+
+@app.get("/api/summary/auto")
+def summary_auto(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    now = datetime.utcnow()
+    tomorrow = now + timedelta(days=1)
+    results = []
+    if tomorrow.month != now.month:
+        rows = _period_rows(db, u.id, now.year, now.month)
+        data = build_summary(rows)
+        if data:
+            results.append({
+                "type": "month", "year": now.year, "month": now.month,
+                "title": f"Итоги {MONTHS_GEN[now.month]} {now.year}", "data": data,
+            })
+    if tomorrow.year != now.year:
+        rows = _period_rows(db, u.id, now.year)
+        data = build_summary(rows)
+        if data:
+            results.append({
+                "type": "year", "year": now.year,
+                "title": f"Итоги {now.year} года", "data": data,
+            })
+    return {"summaries": results}
+
+@app.get("/api/summary/month/{year}/{month}")
+def summary_month(year: int, month: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    rows = _period_rows(db, u.id, year, month)
+    data = build_summary(rows)
+    return {
+        "type": "month", "year": year, "month": month,
+        "title": f"Итоги {MONTHS_GEN[month]} {year}", "data": data,
+    }
+
+@app.get("/api/summary/year/{year}")
+def summary_year(year: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    rows = _period_rows(db, u.id, year)
+    data = build_summary(rows)
+    return {
+        "type": "year", "year": year,
+        "title": f"Итоги {year} года", "data": data,
     }
 
 @app.get("/", response_class=HTMLResponse)
@@ -276,7 +478,7 @@ def bot_worker():
         try:
             r = httpx.get(
                 f"https://api.telegram.org/bot{token}/getUpdates",
-                params={"offset": offset, "timeout": 25}, timeout=35
+                params={"offset": offset, "timeout": 25}, timeout=35,
             )
             for upd in r.json().get("result", []):
                 offset = upd["update_id"] + 1
@@ -287,15 +489,15 @@ def bot_worker():
                     chat_id = msg["chat"]["id"]
                     markup = {"inline_keyboard": [[{
                         "text": "🍵 Открыть чайный дневник",
-                        "web_app": {"url": webapp_url}
+                        "web_app": {"url": webapp_url},
                     }]]} if webapp_url else None
                     httpx.post(
                         f"https://api.telegram.org/bot{token}/sendMessage",
                         json={
                             "chat_id": chat_id,
-                            "text": "Нажми кнопку ниже, чтобы открыть чайный дневник:",
+                            "text": "Нажми кнопку ниже, чтобы открыть дневник:",
                             "reply_markup": markup,
-                        }
+                        },
                     )
         except Exception:
             time.sleep(3)
@@ -310,165 +512,214 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
 <title>茶 Чайный дневник</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&family=Noto+Serif+SC:wght@400;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700&family=Cormorant+Garamond:wght@500;600;700&family=Noto+Serif+SC:wght@500;700&display=swap" rel="stylesheet">
 <style>
   :root {
-    --ink: #0c110f;
-    --jade: #17241f;
-    --jade2: #1f332c;
-    --paper: #f3e6ce;
-    --gold: #c9a66b;
-    --gold2: #e2c58f;
+    --bg: #f5ecdb;
+    --bg2: #e8dcc3;
+    --card: #fffcf3;
+    --ink: #2a2018;
+    --ink2: #574636;
+    --muted: #8c7a62;
     --red: #b23a2a;
-    --red2: #8c261a;
-    --muted: #9b8f7d;
-    --line: rgba(201,166,107,.25);
+    --red2: #8a2618;
+    --gold: #a67c44;
+    --gold2: #c9a662;
+    --line: rgba(178,58,42,.16);
   }
-  * { box-sizing: border-box; font-family: "Cormorant Garamond", "Noto Serif SC", Georgia, serif; -webkit-tap-highlight-color: transparent; }
+  * { box-sizing: border-box; font-family: "Cormorant Garamond", Georgia, serif; -webkit-tap-highlight-color: transparent; }
   body {
     margin: 0;
-    background-color: var(--ink);
-    color: var(--paper);
-    padding-bottom: 88px;
+    background: var(--bg);
+    color: var(--ink);
+    padding-bottom: 92px;
     min-height: 100vh;
     background-image:
-      radial-gradient(circle at 15% 10%, rgba(178,58,42,.16), transparent 35%),
-      radial-gradient(circle at 85% 25%, rgba(201,166,107,.12), transparent 40%),
-      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='400' height='300' viewBox='0 0 400 300'%3E%3Cg fill='none' stroke='%23c9a66b' stroke-opacity='0.07' stroke-width='1.2'%3E%3Cpath d='M0 230 Q60 170 120 210 T240 200 T400 220'/%3E%3Cpath d='M0 260 Q80 205 160 240 T320 235 T400 250'/%3E%3Ccircle cx='70' cy='80' r='24'/%3E%3Ccircle cx='320' cy='60' r='18'/%3E%3Cpath d='M40 110 q30 -18 60 0 M270 100 q28 -16 56 0'/%3E%3C/g%3E%3C/svg%3E");
+      radial-gradient(circle at 12% 8%, rgba(178,58,42,.07), transparent 40%),
+      radial-gradient(circle at 88% 20%, rgba(166,124,68,.09), transparent 45%),
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='420' height='320' viewBox='0 0 420 320'%3E%3Cg fill='none' stroke='%232a2018' stroke-opacity='0.045' stroke-width='1.1'%3E%3Cpath d='M0 250 Q70 180 140 225 T280 210 T420 240'/%3E%3Cpath d='M0 285 Q90 220 180 260 T360 250 T420 275'/%3E%3Ccircle cx='75' cy='78' r='26'/%3E%3Ccircle cx='340' cy='58' r='19'/%3E%3Cpath d='M38 118 q34 -20 68 0 M278 96 q32 -18 64 0'/%3E%3C/g%3E%3C/svg%3E");
     background-attachment: fixed;
   }
   .wrap { max-width: 520px; margin: 0 auto; padding: 0 14px; }
 
-  .topbar { display: flex; align-items: center; gap: 12px; padding: 16px 4px 8px; }
+  .topbar { display: flex; align-items: center; gap: 12px; padding: 18px 4px 10px; }
   .seal {
-    width: 44px; height: 44px; border-radius: 10px;
+    width: 46px; height: 46px; border-radius: 11px;
     background: linear-gradient(145deg, var(--red), var(--red2));
-    border: 1px solid var(--gold);
     display: flex; align-items: center; justify-content: center;
-    font-family: "Noto Serif SC", serif; font-size: 24px; color: #f7ebd5;
-    box-shadow: 0 4px 16px rgba(178,58,42,.35), inset 0 0 0 2px rgba(255,255,255,.08);
+    font-family: "Noto Serif SC", serif; font-size: 25px; color: #fdf3dd;
+    box-shadow: 0 4px 14px rgba(178,58,42,.28), inset 0 0 0 2px rgba(255,255,255,.12);
+    border: 1px solid rgba(255,255,255,.3);
   }
-  .title-block h1 { margin: 0; font-size: 23px; color: var(--gold2); letter-spacing: .5px; font-weight: 700; }
-  .title-block .sub { font-size: 12px; color: var(--muted); letter-spacing: 1.5px; text-transform: uppercase; }
+  .title-block h1 { margin: 0; font-family: "Playfair Display", serif; font-size: 25px; color: var(--ink); letter-spacing: .5px; font-weight: 700; }
+  .title-block .sub { font-size: 11px; color: var(--muted); letter-spacing: 2px; text-transform: uppercase; margin-top: 2px; }
 
   .page { display: none; animation: fade .22s ease; }
   .page.active { display: block; }
   @keyframes fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 
   .card {
-    background: linear-gradient(160deg, rgba(31,51,44,.92), rgba(18,28,24,.96));
+    background: var(--card);
     border: 1px solid var(--line);
     border-radius: 16px;
     padding: 16px;
     margin-bottom: 14px;
-    box-shadow: 0 8px 24px rgba(0,0,0,.35), inset 0 1px 0 rgba(226,197,143,.08);
+    box-shadow: 0 4px 18px rgba(60,40,20,.06), 0 1px 2px rgba(60,40,20,.04);
     position: relative;
   }
   .card::before {
     content: ""; position: absolute; inset: 5px; border-radius: 12px;
-    border: 1px solid rgba(201,166,107,.1); pointer-events: none;
+    border: 1px solid rgba(166,124,68,.1); pointer-events: none;
   }
 
   .hero-btn {
-    width: 100%; display: flex; align-items: center; justify-content: space-between;
-    padding: 18px 18px; border-radius: 16px; border: 1px solid rgba(226,197,143,.45);
-    background: linear-gradient(135deg, #b23a2a 0%, #8c261a 100%);
-    color: #fdf3e2; font-size: 19px; font-weight: 700; letter-spacing: .3px;
-    box-shadow: 0 10px 26px rgba(178,58,42,.32), inset 0 1px 0 rgba(255,255,255,.15);
-    margin-bottom: 12px; cursor: pointer;
+    width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 26px 18px; border-radius: 18px; border: none;
+    background: linear-gradient(135deg, #b23a2a 0%, #8a2618 100%);
+    color: #fdf3dd; font-size: 23px; font-weight: 700; letter-spacing: .5px; line-height: 1.25;
+    box-shadow: 0 10px 22px rgba(178,58,42,.28), inset 0 1px 0 rgba(255,255,255,.12);
+    margin-bottom: 12px; cursor: pointer; gap: 4px; text-align: center;
+    font-family: "Playfair Display", "Cormorant Garamond", Georgia, serif;
   }
   .hero-btn.secondary {
-    background: linear-gradient(135deg, #233a32 0%, #162620 100%);
-    border-color: var(--line);
-    color: var(--gold2);
-    box-shadow: 0 8px 20px rgba(0,0,0,.3);
+    background: linear-gradient(135deg, #fffcf3 0%, #f0e2c4 100%);
+    color: var(--red2); border: 1.5px solid rgba(178,58,42,.35);
+    box-shadow: 0 5px 14px rgba(60,40,20,.08);
   }
-  .hero-btn .ic { font-size: 22px; opacity: .95; }
-  .hero-btn small { display: block; font-size: 12px; font-weight: 400; opacity: .78; margin-top: 2px; }
+  .hero-btn small { display: block; font-size: 13px; font-weight: 500; opacity: .82; letter-spacing: .2px; font-family: "Cormorant Garamond", serif; }
+  .hero-btn.secondary small { color: var(--ink2); opacity: .75; }
 
-  .section-title { font-size: 16px; color: var(--gold2); margin: 4px 2px 10px; font-weight: 600; letter-spacing: .4px; }
-  label { display: block; font-size: 13px; color: var(--muted); margin: 12px 0 6px; letter-spacing: .4px; }
+  .section-title { font-family: "Playfair Display", serif; font-size: 17px; color: var(--ink); margin: 4px 2px 10px; font-weight: 700; letter-spacing: .3px; }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 12px 0 6px; letter-spacing: .5px; }
   input, select, textarea {
     width: 100%; padding: 11px 12px; border-radius: 11px;
-    border: 1px solid rgba(201,166,107,.25);
-    background: rgba(10,16,13,.85); color: var(--paper); font-size: 16px;
-    outline: none;
+    border: 1px solid rgba(166,124,68,.35);
+    background: #fffdf8; color: var(--ink); font-size: 16px; outline: none;
+    font-family: "Cormorant Garamond", Georgia, serif;
   }
-  input:focus, select:focus, textarea:focus { border-color: var(--gold); }
-  input::placeholder, textarea::placeholder { color: #6f6558; }
+  input:focus, select:focus, textarea:focus { border-color: var(--red); box-shadow: 0 0 0 2px rgba(178,58,42,.08); }
+  input::placeholder, textarea::placeholder { color: #b3a184; font-style: italic; }
 
   .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
   .chip {
-    padding: 9px 13px; border-radius: 11px;
-    background: rgba(14,22,19,.85); color: var(--paper);
-    border: 1px solid rgba(201,166,107,.22);
-    font-size: 14px; cursor: pointer; transition: .15s;
+    padding: 9px 14px; border-radius: 11px;
+    background: #fffdf8; color: var(--ink);
+    border: 1px solid rgba(166,124,68,.3);
+    font-size: 15px; cursor: pointer; transition: .15s; font-weight: 500;
   }
   .chip.sel {
-    background: linear-gradient(135deg, var(--gold2), var(--gold));
-    color: #1b1610; font-weight: 700; border-color: var(--gold2);
-    box-shadow: 0 3px 12px rgba(201,166,107,.3);
+    background: linear-gradient(135deg, #b23a2a, #8a2618);
+    color: #fdf3dd; font-weight: 700; border-color: transparent;
+    box-shadow: 0 3px 10px rgba(178,58,42,.28);
   }
 
   .btn {
-    width: 100%; padding: 13px; border-radius: 12px; border: 1px solid rgba(226,197,143,.4);
-    background: linear-gradient(135deg, #b23a2a, #8c261a);
-    color: #fdf3e2; font-weight: 700; font-size: 17px; margin-top: 12px; cursor: pointer;
-    box-shadow: 0 6px 18px rgba(178,58,42,.25);
+    width: 100%; padding: 14px; border-radius: 13px; border: none;
+    background: linear-gradient(135deg, #b23a2a, #8a2618);
+    color: #fdf3dd; font-weight: 700; font-size: 18px; margin-top: 12px; cursor: pointer;
+    box-shadow: 0 6px 16px rgba(178,58,42,.22);
+    font-family: "Cormorant Garamond", Georgia, serif;
   }
   .btn.sec {
-    background: linear-gradient(135deg, #243a32, #16241f);
-    color: var(--gold2); border-color: var(--line); box-shadow: none;
+    background: #fffdf8; color: var(--red2); border: 1.5px solid rgba(178,58,42,.3);
+    box-shadow: none;
   }
-  .btn.small { width: auto; padding: 8px 14px; font-size: 14px; margin-top: 8px; }
+  .btn.small { width: auto; padding: 9px 15px; font-size: 15px; margin-top: 8px; }
   .btn:disabled { opacity: .45; }
 
   .wizard-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
-  .step-info { font-size: 13px; color: var(--muted); letter-spacing: 1px; }
-  .progress { height: 4px; background: rgba(201,166,107,.15); border-radius: 4px; margin-top: 8px; overflow: hidden; }
+  .step-info { font-size: 13px; color: var(--muted); letter-spacing: 1px; font-family: "Playfair Display", serif; }
+  .progress { height: 5px; background: rgba(166,124,68,.15); border-radius: 4px; margin-top: 8px; overflow: hidden; }
   .progress > div { height: 100%; background: linear-gradient(90deg, var(--red), var(--gold)); transition: width .25s; }
 
   .tabs {
     position: fixed; bottom: 0; left: 0; right: 0;
     display: flex; justify-content: center; gap: 6px;
-    background: rgba(12,17,15,.96); backdrop-filter: blur(10px);
-    border-top: 1px solid var(--line);
+    background: rgba(245,236,219,.96); backdrop-filter: blur(10px);
+    border-top: 1px solid rgba(166,124,68,.25);
     padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
   }
   .tab {
     flex: 1; max-width: 110px; text-align: center; padding: 8px 4px;
     font-size: 12px; color: var(--muted); background: transparent;
     border: 1px solid transparent; border-radius: 12px; cursor: pointer;
+    font-weight: 500;
   }
   .tab.active {
-    color: var(--gold2); background: rgba(201,166,107,.12);
-    border-color: rgba(201,166,107,.3); font-weight: 700;
+    color: var(--red2); background: rgba(178,58,42,.08);
+    border-color: rgba(178,58,42,.28); font-weight: 700;
   }
 
   .item {
-    background: linear-gradient(160deg, rgba(28,45,38,.9), rgba(16,25,21,.95));
-    border: 1px solid rgba(201,166,107,.18);
+    background: var(--card);
+    border: 1px solid rgba(166,124,68,.25);
     border-radius: 14px; padding: 13px; margin-bottom: 11px;
+    box-shadow: 0 2px 8px rgba(60,40,20,.05);
   }
-  .item.active-session { border-color: var(--gold); box-shadow: 0 0 0 1px rgba(201,166,107,.35), 0 6px 20px rgba(0,0,0,.35); }
-  .item img { width: 100%; border-radius: 10px; margin-top: 9px; max-height: 230px; object-fit: cover; border: 1px solid var(--line); }
+  .item.active-session { border-color: var(--red); box-shadow: 0 0 0 1px rgba(178,58,42,.28), 0 6px 18px rgba(178,58,42,.14); }
+  .item img { width: 100%; border-radius: 10px; margin-top: 9px; max-height: 230px; object-fit: cover; border: 1px solid rgba(166,124,68,.3); }
   .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .muted { color: var(--muted); font-size: 13px; }
-  .tea-name { font-size: 17px; font-weight: 700; color: var(--gold2); }
+  .tea-name { font-family: "Playfair Display", serif; font-size: 18px; font-weight: 700; color: var(--ink); }
   .badge {
-    font-size: 11px; padding: 3px 8px; border-radius: 20px;
-    background: rgba(201,166,107,.14); color: var(--gold2); border: 1px solid rgba(201,166,107,.25);
+    font-size: 12px; padding: 3px 9px; border-radius: 20px;
+    background: rgba(178,58,42,.1); color: var(--red2); border: 1px solid rgba(178,58,42,.25);
+    font-weight: 600;
   }
   .stat-row { display: flex; justify-content: space-between; padding: 7px 0; font-size: 15px; }
-  .bar-wrap { height: 6px; background: rgba(255,255,255,.06); border-radius: 4px; overflow: hidden; margin-bottom: 7px; }
+  .bar-wrap { height: 6px; background: rgba(166,124,68,.15); border-radius: 4px; overflow: hidden; margin-bottom: 7px; }
   .bar { height: 100%; background: linear-gradient(90deg, var(--red), var(--gold)); border-radius: 4px; }
-  .divider { height: 1px; background: var(--line); margin: 12px 0; }
-  .empty { text-align: center; color: var(--muted); padding: 24px 10px; font-size: 15px; }
+  .divider { height: 1px; background: rgba(166,124,68,.25); margin: 12px 0; }
+  .empty { text-align: center; color: var(--muted); padding: 26px 10px; font-size: 15px; font-style: italic; }
   .search-box { position: relative; margin-bottom: 12px; }
   .search-box input { padding-left: 38px; }
-  .search-box::before { content: "🔍"; position: absolute; left: 12px; top: 11px; font-size: 15px; opacity: .6; }
-  .timer { font-size: 22px; color: var(--gold2); font-weight: 700; letter-spacing: 1px; }
-  .photo-prev { width: 100%; border-radius: 10px; margin-top: 10px; border: 1px solid var(--line); max-height: 220px; object-fit: cover; }
+  .search-box::before { content: "🔍"; position: absolute; left: 12px; top: 11px; font-size: 15px; opacity: .55; }
+  .timer { font-family: "Playfair Display", serif; font-size: 23px; color: var(--red2); font-weight: 700; letter-spacing: .5px; }
+  .photo-prev { width: 100%; border-radius: 10px; margin-top: 10px; border: 1px solid rgba(166,124,68,.35); max-height: 220px; object-fit: cover; }
+
+  /* Звёзды */
+  .stars { display: flex; gap: 10px; justify-content: center; padding: 6px 0 2px; }
+  .star {
+    font-size: 38px; line-height: 1; cursor: pointer; color: #d8c7a8;
+    transition: transform .12s, color .12s; background: none; border: none; padding: 0;
+  }
+  .star.on { color: var(--red); text-shadow: 0 2px 10px rgba(178,58,42,.3); transform: scale(1.08); }
+  .star:active { transform: scale(.92); }
+
+  /* Модалки */
+  .modal {
+    position: fixed; inset: 0; z-index: 1000;
+    background: rgba(42,32,24,.88); backdrop-filter: blur(6px);
+    overflow-y: auto; padding: 20px 0 40px;
+    display: none;
+  }
+  .modal.show { display: block; }
+  .summary-hero {
+    background: linear-gradient(135deg, #b23a2a, #8a2618);
+    color: #fdf3dd; padding: 26px 20px; text-align: center;
+    border-radius: 20px; margin-bottom: 14px;
+    box-shadow: 0 10px 26px rgba(0,0,0,.3);
+  }
+  .summary-hero .seal2 {
+    width: 52px; height: 52px; margin: 0 auto 10px;
+    border-radius: 12px; background: rgba(255,255,255,.15);
+    display: flex; align-items: center; justify-content: center;
+    font-family: "Noto Serif SC", serif; font-size: 30px;
+    border: 1px solid rgba(255,255,255,.3);
+  }
+  .summary-hero h2 { margin: 4px 0 6px; font-family: "Playfair Display", serif; font-size: 26px; letter-spacing: .5px; }
+  .summary-hero .totals { font-size: 15px; opacity: .92; }
+  .summary-hero .totals b { font-size: 22px; }
+
+  .crit-row { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid rgba(166,124,68,.15); }
+  .crit-row:last-child { border-bottom: none; }
+  .crit-row .lbl { flex: 0 0 96px; color: var(--muted); font-size: 13px; }
+  .crit-row .val { flex: 1; font-weight: 600; color: var(--ink); font-size: 15px; }
+  .crit-row .val small { font-weight: 400; color: var(--muted); display: block; font-size: 12px; }
+  .crit-row .num { font-family: "Playfair Display", serif; color: var(--red2); font-weight: 700; }
+
+  .photo-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .photo-grid img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 8px; border: 1px solid rgba(166,124,68,.3); }
 </style>
 </head>
 <body>
@@ -481,38 +732,37 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- ГЛАВНАЯ -->
   <div id="page-home" class="page active">
     <div id="home_active"></div>
-
-    <div class="card">
-      <div class="section-title">Новое чаепитие</div>
+    <div class="card" style="padding: 20px 16px">
+      <div class="section-title" style="text-align:center">Новое чаепитие</div>
       <button class="hero-btn" onclick="startWizard('now')">
-        <div>🍵 Начать чаепитие<small>Запустить таймер прямо сейчас</small></div>
-        <span class="ic">›</span>
+        🍵 Начать чаепитие
+        <small>Запустить таймер прямо сейчас</small>
       </button>
       <button class="hero-btn secondary" onclick="startWizard('done')">
-        <div>📜 Добавить чаепитие<small>Если уже попил — указать время</small></div>
-        <span class="ic">›</span>
+        📜 Добавить чаепитие
+        <small>Если уже попил — указать время и фото</small>
       </button>
     </div>
-
     <div id="home_overview"></div>
   </div>
 
-  <!-- МОИ -->
   <div id="page-mine" class="page">
     <div class="section-title">Мои чаепития</div>
     <div id="mine_list"></div>
   </div>
 
-  <!-- СТАТЫ -->
   <div id="page-stats" class="page">
     <div class="section-title">Статистика</div>
+    <div class="card">
+      <div class="section-title" style="margin-top:0">Итоги периодов</div>
+      <button class="btn sec" onclick="openMonthSummary()">📅 Итоги текущего месяца</button>
+      <button class="btn sec" onclick="openYearSummary()">🏮 Итоги текущего года</button>
+    </div>
     <div id="stats_box"></div>
   </div>
 
-  <!-- ЛЮДИ -->
   <div id="page-users" class="page">
     <div class="section-title">Другие чайники</div>
     <div class="search-box">
@@ -521,7 +771,6 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
     <div id="users_list"></div>
   </div>
 
-  <!-- МАСТЕР (WIZARD) -->
   <div id="page-wizard" class="page">
     <div class="card">
       <div class="wizard-top">
@@ -538,7 +787,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- ПРОФИЛЬ (оверлей) -->
+<!-- Профиль -->
 <div id="profile_modal" class="wrap" style="display:none">
   <div class="card">
     <div class="row">
@@ -547,6 +796,49 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
     </div>
     <div id="profile_body" style="margin-top:10px"></div>
   </div>
+</div>
+
+<!-- Завершение чаепития -->
+<div id="finish_modal" class="modal">
+  <div class="wrap">
+    <div class="card">
+      <div class="row">
+        <div class="section-title" style="margin:0">Завершить чаепитие</div>
+        <button class="btn sec small" style="margin:0" onclick="closeFinishModal()">✕</button>
+      </div>
+      <div class="muted" id="finish_sub" style="margin-top:4px"></div>
+
+      <label>Оценка чая</label>
+      <div class="stars" id="finish_stars"></div>
+
+      <label>Способ заваривания</label>
+      <div class="chips" id="finish_brew_chips"></div>
+
+      <div id="finish_brew_temp_box" style="display:none">
+        <label>Температура воды</label>
+        <input id="finish_brew_temp" placeholder="Например, 90°C или 95°C">
+      </div>
+
+      <div id="finish_brew_details_box" style="display:none">
+        <label id="finish_brew_details_label">Детали заваривания</label>
+        <textarea id="finish_brew_details" rows="2" placeholder="Количество проливов / время настаивания..."></textarea>
+      </div>
+
+      <label>Заметка о вкусе</label>
+      <textarea id="finish_notes" rows="2" placeholder="Аромат, вкус, послевкусие..."></textarea>
+
+      <label>Фото чаепития</label>
+      <input type="file" accept="image/*" onchange="uploadFinishPhoto(this)">
+      <div id="finish_photo_prev"></div>
+
+      <button class="btn" onclick="submitFinish()">Завершить и сохранить</button>
+    </div>
+  </div>
+</div>
+
+<!-- Итоги месяца / года -->
+<div id="summary_modal" class="modal">
+  <div class="wrap" id="summary_content"></div>
 </div>
 
 <div class="tabs">
@@ -566,10 +858,29 @@ const headers = () => {
   return h;
 };
 
-const TEA_TYPES = ["Зелёный","Белый","Улун","Шен пуэр","Шу пуэр","Красный","Тёмный улун","Травяной","Другое"];
-const VESSELS = ["Исинский чайник","Гайвань","Глиняный чайник","Колба/Типодан","Пиала","Другое"];
-const LOCATIONS = ["Дом","Чайная","Парк","В гостях","Офис","Другое"];
-const MOODS = ["Спокойствие","Медитация","Уют","Бодрость","Компания","Вдохновение","Другое"];
+let OPTIONS = {tea_type:[], vessel:[], location:[], mood:[]};
+const BASE = {
+  tea_type: ["Зелёный","Белый","Улун","Шен пуэр","Шу пуэр","Красный","Тёмный улун","Травяной"],
+  vessel: ["Исинский чайник","Гайвань","Глиняный чайник","Колба/Типодан","Пиала"],
+  location: ["Дом","Чайная","Природа"],
+  mood: ["Радость","Покой","Грусть","Вдохновение","Уют"],
+};
+function listFor(cat) {
+  const result = [...BASE[cat]];
+  const seen = new Set(BASE[cat]);
+  (OPTIONS[cat] || []).forEach(v => {
+    if (!seen.has(v) && v !== 'Другое') { result.push(v); seen.add(v); }
+  });
+  result.push('Другое');
+  return result;
+}
+
+async function fetchOptions() {
+  try {
+    const r = await fetch('/api/options', {headers: headers()});
+    OPTIONS = await r.json();
+  } catch (e) {}
+}
 
 let wiz = null;
 let activeTimer = null;
@@ -589,6 +900,7 @@ function startWizard(mode) {
     location: "", custom_location: "",
     mood: "", custom_mood: "",
     notes: "", photo_url: null,
+    rating: null, brew_method: "", brew_temp: "", brew_details: "",
     started_at: nowLocalInput(0),
     ended_at: nowLocalInput(0),
   };
@@ -596,9 +908,25 @@ function startWizard(mode) {
   go('wizard');
 }
 
-function cancelWizard() {
-  wiz = null;
-  go('home');
+function cancelWizard() { wiz = null; go('home'); }
+
+function renderStars(current, idPrefix = 'wiz_star') {
+  let html = '<div class="stars">';
+  for (let i = 1; i <= 5; i++) {
+    html += `<button type="button" class="star ${i <= (current || 0) ? 'on' : ''}" onclick="pickStar('${idPrefix}', ${i})">★</button>`;
+  }
+  html += '</div>';
+  return html;
+}
+
+function pickStar(prefix, val) {
+  if (prefix === 'wiz_star' && wiz) {
+    wiz.rating = val;
+    renderWizard();
+  } else if (prefix === 'finish_star') {
+    finishState.rating = val;
+    renderFinishStars();
+  }
 }
 
 function renderWizard() {
@@ -610,12 +938,14 @@ function renderWizard() {
   const back = document.getElementById('wiz_back');
   const next = document.getElementById('wiz_next');
   back.style.visibility = wiz.step === 0 ? 'hidden' : 'visible';
-  next.textContent = wiz.step === total - 1 ? (wiz.mode === 'now' ? '🍵 Начать' : '✓ Сохранить') : 'Далее →';
+  next.textContent = wiz.step === total - 1
+    ? (wiz.mode === 'now' ? '🍵 Начать чаепитие' : '✓ Сохранить чаепитие')
+    : 'Далее →';
 
   if (wiz.step === 0) {
     body.innerHTML = `
       <label>Выбери тип чая</label>
-      <div class="chips">${TEA_TYPES.map(t => `<button class="chip ${wiz.tea_type===t?'sel':''}" onclick="pickTea('${t}')">${t}</button>`).join('')}</div>
+      <div class="chips">${listFor('tea_type').map(t => `<button class="chip ${wiz.tea_type===t?'sel':''}" onclick="pickTea('${t}')">${t}</button>`).join('')}</div>
       ${wiz.tea_type==='Другое' ? `<label>Напиши свой тип</label><input id="w_custom_tea" value="${esc(wiz.custom_tea_type)}" placeholder="Например, Габа" oninput="wiz.custom_tea_type=this.value">` : ''}
     `;
   } else if (wiz.step === 1) {
@@ -623,44 +953,63 @@ function renderWizard() {
       <label>Название чая</label>
       <input id="w_name" value="${esc(wiz.tea_name)}" placeholder="Например, Да Хун Пао" oninput="wiz.tea_name=this.value">
     `;
-    setTimeout(()=>document.getElementById('w_name')?.focus(), 100);
+    setTimeout(() => document.getElementById('w_name')?.focus(), 100);
   } else if (wiz.step === 2) {
     body.innerHTML = `
       <label>Посуда для заваривания</label>
-      <div class="chips">${VESSELS.map(v => `<button class="chip ${wiz.vessel===v?'sel':''}" onclick="pickVessel('${v}')">${v}</button>`).join('')}</div>
+      <div class="chips">${listFor('vessel').map(v => `<button class="chip ${wiz.vessel===v?'sel':''}" onclick="pickVessel('${v}')">${v}</button>`).join('')}</div>
       ${wiz.vessel==='Другое' ? `<label>Напиши свою посуду</label><input value="${esc(wiz.custom_vessel)}" placeholder="Например, Котелок" oninput="wiz.custom_vessel=this.value">` : ''}
     `;
   } else if (wiz.step === 3) {
     body.innerHTML = `
       <label>Где пьёшь?</label>
-      <div class="chips">${LOCATIONS.map(l => `<button class="chip ${wiz.location===l?'sel':''}" onclick="pickLoc('${l}')">${l}</button>`).join('')}</div>
+      <div class="chips">${listFor('location').map(l => `<button class="chip ${wiz.location===l?'sel':''}" onclick="pickLoc('${l}')">${l}</button>`).join('')}</div>
       ${wiz.location==='Другое' ? `<label>Напиши место</label><input value="${esc(wiz.custom_location)}" placeholder="Например, На балконе" oninput="wiz.custom_location=this.value">` : ''}
     `;
   } else if (wiz.step === 4) {
     body.innerHTML = `
       <label>Настроение</label>
-      <div class="chips">${MOODS.map(m => `<button class="chip ${wiz.mood===m?'sel':''}" onclick="pickMood('${m}')">${m}</button>`).join('')}</div>
+      <div class="chips">${listFor('mood').map(m => `<button class="chip ${wiz.mood===m?'sel':''}" onclick="pickMood('${m}')">${m}</button>`).join('')}</div>
       ${wiz.mood==='Другое' ? `<label>Напиши настроение</label><input value="${esc(wiz.custom_mood)}" placeholder="Например, Ностальгия" oninput="wiz.custom_mood=this.value">` : ''}
     `;
   } else if (wiz.step === 5) {
-    const isDone = wiz.mode === 'done';
-    body.innerHTML = `
-      ${isDone ? `
+    if (wiz.mode === 'now') {
+      body.innerHTML = `
+        <label>Время начала</label>
+        <input type="datetime-local" id="w_start" value="${wiz.started_at}" onchange="wiz.started_at=this.value">
+        <div class="muted" style="margin-top:6px">Таймер запустится с этого времени. Оценку, способ заваривания и фото добавишь, когда будешь завершать чаепитие.</div>
+        <label>Заметка (необязательно)</label>
+        <textarea rows="2" placeholder="Мысли перед чаепитием..." oninput="wiz.notes=this.value">${esc(wiz.notes)}</textarea>
+      `;
+    } else {
+      body.innerHTML = `
         <label>Когда начал</label>
         <input type="datetime-local" id="w_start" value="${wiz.started_at}" onchange="wiz.started_at=this.value">
         <label>Когда закончил</label>
         <input type="datetime-local" id="w_end" value="${wiz.ended_at}" onchange="wiz.ended_at=this.value">
-      ` : `
-        <label>Время начала</label>
-        <input type="datetime-local" id="w_start" value="${wiz.started_at}" onchange="wiz.started_at=this.value">
-        <div class="muted" style="margin-top:6px">Таймер пойдёт с этого времени. Закончить можно будет на главной.</div>
-      `}
-      <label>Заметка о вкусе / проливах</label>
-      <textarea rows="3" placeholder="Аромат, вкус, послевкусие..." oninput="wiz.notes=this.value">${esc(wiz.notes)}</textarea>
-      <label>Фото</label>
-      <input type="file" accept="image/*" onchange="uploadPhoto(this)">
-      <div id="w_photo_prev">${wiz.photo_url ? `<img class="photo-prev" src="${wiz.photo_url}">` : ''}</div>
-    `;
+        <label>Оценка чая</label>
+        ${renderStars(wiz.rating, 'wiz_star')}
+        <label>Способ заваривания</label>
+        <div class="chips">
+          ${["Проливы","Настаивание","Варка"].map(m => `<button class="chip ${wiz.brew_method===m?'sel':''}" onclick="pickWizBrew('${m}')">${m}</button>`).join('')}
+        </div>
+        ${(wiz.brew_method==='Проливы' || wiz.brew_method==='Настаивание') ? `
+          <label>Температура воды</label>
+          <input value="${esc(wiz.brew_temp)}" placeholder="Например, 90°C" oninput="wiz.brew_temp=this.value">
+          <label>Детали (${wiz.brew_method === 'Проливы' ? 'проливы' : 'время настаивания'})</label>
+          <textarea rows="2" placeholder="${wiz.brew_method === 'Проливы' ? 'Сколько проливов, время...' : 'Сколько минут настаивал...'}" oninput="wiz.brew_details=this.value">${esc(wiz.brew_details)}</textarea>
+        ` : ''}
+        ${wiz.brew_method==='Варка' ? `
+          <label>Способ варки</label>
+          <textarea rows="2" placeholder="Опиши способ варки..." oninput="wiz.brew_details=this.value">${esc(wiz.brew_details)}</textarea>
+        ` : ''}
+        <label>Заметка о вкусе</label>
+        <textarea rows="2" placeholder="Аромат, вкус, послевкусие..." oninput="wiz.notes=this.value">${esc(wiz.notes)}</textarea>
+        <label>Фото</label>
+        <input type="file" accept="image/*" onchange="uploadWizardPhoto(this)">
+        <div id="w_photo_prev">${wiz.photo_url ? `<img class="photo-prev" src="${wiz.photo_url}">` : ''}</div>
+      `;
+    }
   }
 }
 
@@ -668,8 +1017,19 @@ function pickTea(v){ wiz.tea_type = v; renderWizard(); }
 function pickVessel(v){ wiz.vessel = v; renderWizard(); }
 function pickLoc(v){ wiz.location = v; renderWizard(); }
 function pickMood(v){ wiz.mood = v; renderWizard(); }
+function pickWizBrew(v){ wiz.brew_method = v; renderWizard(); }
 
 function prevStep(){ if (wiz && wiz.step > 0) { wiz.step--; renderWizard(); } }
+
+async function uploadWizardPhoto(inp){
+  const f = inp.files[0]; if (!f) return;
+  const fd = new FormData(); fd.append('file', f);
+  const r = await fetch('/api/upload', { method: 'POST', body: fd });
+  const j = await r.json();
+  wiz.photo_url = j.url;
+  const box = document.getElementById('w_photo_prev');
+  if (box) box.innerHTML = `<img class="photo-prev" src="${j.url}">`;
+}
 
 async function nextStep(){
   if (!wiz) return;
@@ -695,7 +1055,7 @@ async function nextStep(){
     renderWizard();
     return;
   }
-  // Финальный шаг
+
   const finalTea = wiz.tea_type === 'Другое' ? wiz.custom_tea_type.trim() : wiz.tea_type;
   const finalVessel = wiz.vessel === 'Другое' ? wiz.custom_vessel.trim() : wiz.vessel;
   const finalLoc = wiz.location === 'Другое' ? wiz.custom_location.trim() : wiz.location;
@@ -708,18 +1068,23 @@ async function nextStep(){
     location: finalLoc,
     mood: finalMood,
     notes: wiz.notes.trim() || null,
-    photo_url: wiz.photo_url,
     is_public: true,
   };
   const startEl = document.getElementById('w_start');
-  const endEl = document.getElementById('w_end');
   if (startEl && startEl.value) payload.started_at = new Date(startEl.value).toISOString();
+
   if (wiz.mode === 'done') {
+    const endEl = document.getElementById('w_end');
     if (!endEl || !endEl.value) return alert('Укажи время окончания');
     const endDate = new Date(endEl.value);
     const startDate = payload.started_at ? new Date(payload.started_at) : new Date();
     if (endDate <= startDate) return alert('Конец должен быть позже начала');
     payload.ended_at = endDate.toISOString();
+    payload.photo_url = wiz.photo_url;
+    payload.rating = wiz.rating;
+    payload.brew_method = wiz.brew_method || null;
+    payload.brew_temp = wiz.brew_temp || null;
+    payload.brew_details = wiz.brew_details || null;
   }
 
   const r = await fetch('/api/sessions', {
@@ -728,25 +1093,117 @@ async function nextStep(){
   if (!r.ok) return alert('Ошибка сохранения');
   if (tg) tg.HapticFeedback?.notificationOccurred('success');
   wiz = null;
-  if (payload.ended_at) {
-    go('mine');
-  } else {
-    go('home');
-  }
+  await fetchOptions();
+  go(payload.ended_at ? 'mine' : 'home');
   loadAll();
 }
 
-async function uploadPhoto(inp){
+async function finishSession(id){
+  const r = await fetch('/api/sessions/mine', { headers: headers() });
+  const rows = await r.json();
+  const session = rows.find(x => x.id === id);
+  if (!session) return;
+  openFinishModal(session);
+}
+
+// === Модалка завершения ===
+let finishState = {
+  session: null, rating: null, brew_method: "", brew_temp: "",
+  brew_details: "", photo_url: null, notes: "",
+};
+
+function openFinishModal(session) {
+  finishState = {
+    session, rating: session.rating || null,
+    brew_method: session.brew_method || "",
+    brew_temp: session.brew_temp || "",
+    brew_details: session.brew_details || "",
+    photo_url: null,
+    notes: session.notes || "",
+  };
+  document.getElementById('finish_sub').textContent = `${session.tea_name} · ${session.tea_type}`;
+  document.getElementById('finish_brew_temp').value = finishState.brew_temp || '';
+  document.getElementById('finish_brew_details').value = finishState.brew_details || '';
+  document.getElementById('finish_notes').value = finishState.notes || '';
+  document.getElementById('finish_photo_prev').innerHTML = '';
+  renderFinishStars();
+  renderFinishBrew();
+  document.getElementById('finish_modal').classList.add('show');
+}
+
+function closeFinishModal() {
+  document.getElementById('finish_modal').classList.remove('show');
+}
+
+function renderFinishStars() {
+  const box = document.getElementById('finish_stars');
+  box.innerHTML = '';
+  for (let i = 1; i <= 5; i++) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'star ' + (i <= (finishState.rating || 0) ? 'on' : '');
+    b.textContent = '★';
+    b.onclick = () => { finishState.rating = i; renderFinishStars(); };
+    box.appendChild(b);
+  }
+}
+
+function renderFinishBrew() {
+  const methods = ["Проливы", "Настаивание", "Варка"];
+  const box = document.getElementById('finish_brew_chips');
+  box.innerHTML = methods.map(m =>
+    `<button type="button" class="chip ${finishState.brew_method===m?'sel':''}" onclick="pickFinishBrew('${m}')">${m}</button>`
+  ).join('');
+  const tempBox = document.getElementById('finish_brew_temp_box');
+  const detBox = document.getElementById('finish_brew_details_box');
+  const detLabel = document.getElementById('finish_brew_details_label');
+  const detArea = document.getElementById('finish_brew_details');
+  if (finishState.brew_method === 'Проливы' || finishState.brew_method === 'Настаивание') {
+    tempBox.style.display = 'block';
+    detBox.style.display = 'block';
+    detLabel.textContent = finishState.brew_method === 'Проливы' ? 'Проливы и время' : 'Время настаивания';
+    detArea.placeholder = finishState.brew_method === 'Проливы' ? 'Сколько проливов, по сколько секунд...' : 'Сколько минут настаивал...';
+  } else if (finishState.brew_method === 'Варка') {
+    tempBox.style.display = 'none';
+    detBox.style.display = 'block';
+    detLabel.textContent = 'Опиши способ варки';
+    detArea.placeholder = 'Например, на медленном огне 10 минут...';
+  } else {
+    tempBox.style.display = 'none';
+    detBox.style.display = 'none';
+  }
+}
+
+function pickFinishBrew(m) {
+  finishState.brew_method = m;
+  renderFinishBrew();
+}
+
+async function uploadFinishPhoto(inp) {
   const f = inp.files[0]; if (!f) return;
   const fd = new FormData(); fd.append('file', f);
   const r = await fetch('/api/upload', { method: 'POST', body: fd });
   const j = await r.json();
-  wiz.photo_url = j.url;
-  document.getElementById('w_photo_prev').innerHTML = `<img class="photo-prev" src="${j.url}">`;
+  finishState.photo_url = j.url;
+  document.getElementById('finish_photo_prev').innerHTML = `<img class="photo-prev" src="${j.url}">`;
 }
 
-async function finishSession(id){
-  await fetch(`/api/sessions/${id}/finish`, { method: 'POST', headers: headers() });
+async function submitFinish() {
+  if (!finishState.session) return;
+  const body = {
+    rating: finishState.rating,
+    brew_method: finishState.brew_method || null,
+    brew_temp: document.getElementById('finish_brew_temp').value.trim() || null,
+    brew_details: document.getElementById('finish_brew_details').value.trim() || null,
+    notes: document.getElementById('finish_notes').value.trim() || null,
+    photo_url: finishState.photo_url,
+  };
+  const r = await fetch(`/api/sessions/${finishState.session.id}/finish`, {
+    method: 'POST', headers: headers(), body: JSON.stringify(body)
+  });
+  if (!r.ok) return alert('Ошибка завершения');
+  if (tg) tg.HapticFeedback?.notificationOccurred('success');
+  closeFinishModal();
   loadAll();
 }
 
@@ -767,6 +1224,11 @@ function liveElapsed(startIso){
   return Math.max(0, Math.floor((Date.now() - start) / 1000));
 }
 
+function starsInline(rating){
+  if (!rating) return '';
+  return ' ' + '★'.repeat(rating) + '☆'.repeat(5 - rating);
+}
+
 function renderActiveCard(s){
   return `
     <div class="card item active-session" style="margin-bottom:14px">
@@ -783,13 +1245,17 @@ function renderActiveCard(s){
 
 function sessionCard(s){
   const done = !!s.ended_at;
+  const extra = [];
+  if (s.brew_method) extra.push(s.brew_method + (s.brew_temp ? ` · ${s.brew_temp}` : ''));
+  if (s.brew_details) extra.push(s.brew_details);
   return `
     <div class="item">
       <div class="row">
-        <div class="tea-name">${esc(s.tea_name)}</div>
+        <div class="tea-name">${esc(s.tea_name)}${starsInline(s.rating)}</div>
         <span class="badge">${done ? fmtDur(s.duration_seconds) : '⏳ идёт'}</span>
       </div>
       <div class="muted" style="margin-top:4px">${esc(s.tea_type)} · ${esc(s.vessel)} · ${esc(s.location)} · ${esc(s.mood)}</div>
+      ${extra.length ? `<div class="muted" style="margin-top:2px">☕ ${esc(extra.join(' — '))}</div>` : ''}
       <div class="muted" style="margin-top:2px">${fmtTime(s.started_at)}${s.ended_at ? ' — ' + fmtTime(s.ended_at) : ''}</div>
       ${s.notes ? `<div style="margin-top:8px;font-size:15px;line-height:1.4">${esc(s.notes)}</div>` : ''}
       ${s.photo_url ? `<img src="${esc(s.photo_url)}">` : ''}
@@ -801,24 +1267,20 @@ async function loadAll(){
   const r = await fetch('/api/sessions/mine', { headers: headers() });
   const rows = await r.json();
   const active = rows.filter(x => !x.ended_at);
-  const done = rows.filter(x => x.ended_at);
 
-  // Главная: активная сессия + краткая сводка
   document.getElementById('home_active').innerHTML = active.map(renderActiveCard).join('');
   const last = rows[0];
   document.getElementById('home_overview').innerHTML = `
     <div class="card">
       <div class="section-title">Кратко</div>
       <div class="stat-row"><span>Всего записей</span><b>${rows.length}</b></div>
-      ${last ? `<div class="divider"></div><div class="muted">Последний чай</div><div class="tea-name" style="margin-top:4px">${esc(last.tea_name)}</div><div class="muted">${esc(last.tea_type)} · ${fmtTime(last.started_at)}</div>` : '<div class="empty">Пока пусто — начни первое чаепитие 🍵</div>'}
+      ${last ? `<div class="divider"></div><div class="muted">Последний чай</div><div class="tea-name" style="margin-top:4px">${esc(last.tea_name)}${starsInline(last.rating)}</div><div class="muted">${esc(last.tea_type)} · ${fmtTime(last.started_at)}</div>` : '<div class="empty">Пока пусто — начни первое чаепитие 🍵</div>'}
     </div>`;
 
-  // Мои
   document.getElementById('mine_list').innerHTML = rows.length
     ? rows.map(s => s.ended_at ? sessionCard(s) : renderActiveCard(s)).join('')
     : '<div class="empty">Записей пока нет</div>';
 
-  // Таймеры
   if (activeTimer) clearInterval(activeTimer);
   if (active.length) {
     activeTimer = setInterval(() => {
@@ -852,12 +1314,14 @@ async function loadStats(){
       <div class="stat-row"><span>Всего чаепитий</span><b>${s.total}</b></div>
       <div class="divider"></div>
       <div class="stat-row"><span>Средняя длительность</span><b>${fmtDur(s.avg_duration_seconds)}</b></div>
+      ${s.avg_rating != null ? `<div class="stat-row"><span>Средняя оценка</span><b>${s.avg_rating.toFixed(1)} ★</b></div>` : ''}
     </div>
     ${block('По типам чая', s.by_tea_type)}
     ${block('По названиям', s.by_tea_name)}
     ${block('По посуде', s.by_vessel)}
     ${block('По местам', s.by_location)}
     ${block('По настроению', s.by_mood)}
+    ${block('По способу заваривания', s.by_brew_method)}
     ${block('По времени суток', s.by_hour)}
     ${block('Итоги по месяцам', s.by_month)}
     ${block('Итоги по годам', s.by_year)}
@@ -883,16 +1347,12 @@ async function loadUsers(){
 async function openProfile(uid){
   const r = await fetch(`/api/users/${uid}`, { headers: headers() });
   const p = await r.json();
-  document.getElementById('page-users').style.display = 'none';
-  document.getElementById('page-home').style.display = 'none';
-  document.getElementById('page-mine').style.display = 'none';
-  document.getElementById('page-stats').style.display = 'none';
-  document.getElementById('page-wizard').style.display = 'none';
   document.getElementById('profile_modal').style.display = 'block';
   document.getElementById('prof_title').textContent = p.user.first_name || p.user.username || 'Профиль';
   document.getElementById('profile_body').innerHTML = `
     <div class="stat-row"><span>Всего чаепитий</span><b>${p.stats.total}</b></div>
     <div class="stat-row"><span>Средняя длительность</span><b>${fmtDur(p.stats.avg_duration_seconds)}</b></div>
+    ${p.stats.avg_rating != null ? `<div class="stat-row"><span>Средняя оценка</span><b>${p.stats.avg_rating.toFixed(1)} ★</b></div>` : ''}
     <div class="divider"></div>
     ${p.sessions.length ? p.sessions.map(sessionCard).join('') : '<div class="empty">Нет публичных чаепитий</div>'}
   `;
@@ -900,13 +1360,74 @@ async function openProfile(uid){
 
 function closeProfile(){
   document.getElementById('profile_modal').style.display = 'none';
-  go('users');
+}
+
+// === Итоги месяца / года ===
+function renderSummaryCard(sum) {
+  const d = sum.data;
+  if (!d) return '<div class="card empty">За этот период нет записей</div>';
+  const critHtml = d.criteria.map(c => {
+    const most = c.most ? `${esc(c.most.value)} <span class="num">${c.most.count}×</span>` : '—';
+    const least = c.least ? `${esc(c.least.value)} <span class="num">${c.least.count}×</span>` : '—';
+    return `<div class="crit-row">
+      <div class="lbl">${esc(c.label)}</div>
+      <div class="val">${most}<small>реже всего: ${least}</small></div>
+    </div>`;
+  }).join('');
+  const photosHtml = d.photos && d.photos.length
+    ? `<div class="card"><div class="section-title">Фото периода</div><div class="photo-grid">${d.photos.map(u => `<img src="${esc(u)}">`).join('')}</div></div>`
+    : '';
+  return `
+    <div class="summary-hero">
+      <div class="seal2">茶</div>
+      <h2>${esc(sum.title)}</h2>
+      <div class="totals">Чаепитий: <b>${d.total}</b><br>
+      Средняя длительность: <b>${fmtDur(d.avg_duration_seconds)}</b>${d.avg_rating != null ? `<br>Средняя оценка: <b>${d.avg_rating.toFixed(1)} ★</b>` : ''}</div>
+    </div>
+    <div class="card">
+      <div class="section-title">Что чаще и реже всего</div>
+      ${critHtml}
+    </div>
+    ${photosHtml}
+    <button class="btn sec" onclick="closeSummary()">Закрыть</button>
+  `;
+}
+
+function openSummaryModal(html) {
+  document.getElementById('summary_content').innerHTML = html;
+  document.getElementById('summary_modal').classList.add('show');
+}
+function closeSummary() {
+  document.getElementById('summary_modal').classList.remove('show');
+}
+
+async function openMonthSummary() {
+  const now = new Date();
+  const r = await fetch(`/api/summary/month/${now.getFullYear()}/${now.getMonth()+1}`, { headers: headers() });
+  const sum = await r.json();
+  openSummaryModal(renderSummaryCard(sum));
+}
+
+async function openYearSummary() {
+  const now = new Date();
+  const r = await fetch(`/api/summary/year/${now.getFullYear()}`, { headers: headers() });
+  const sum = await r.json();
+  openSummaryModal(renderSummaryCard(sum));
+}
+
+async function checkAutoSummaries() {
+  try {
+    const r = await fetch('/api/summary/auto', { headers: headers() });
+    const j = await r.json();
+    if (j.summaries && j.summaries.length) {
+      const html = j.summaries.map(renderSummaryCard).join('<div style="height:14px"></div>');
+      openSummaryModal(html);
+    }
+  } catch (e) {}
 }
 
 function go(name){
-  // Если открыт профиль — закрываем
   document.getElementById('profile_modal').style.display = 'none';
-  document.querySelectorAll('.page').forEach(p => p.style.display = '');
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
   document.getElementById('page-' + name).classList.add('active');
@@ -917,7 +1438,11 @@ function go(name){
   if (name === 'users') loadUsers();
 }
 
-loadAll();
+(async function init(){
+  await fetchOptions();
+  await loadAll();
+  checkAutoSummaries();
+})();
 </script>
 </body>
 </html>"""

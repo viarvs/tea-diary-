@@ -1,6 +1,6 @@
 from datetime import datetime, timezone, timedelta
 from typing import Optional
-import os, hmac, hashlib, time, threading, sqlite3
+import os, hmac, hashlib, time, threading, sqlite3, json
 from urllib.parse import parse_qsl
 from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
@@ -114,39 +114,88 @@ def verify_init_data(init_data: str, token: str) -> dict:
         raise HTTPException(401, "bad signature")
     return parsed
 
+def extract_tg_user(parsed: dict) -> dict:
+    # В Telegram initData пользователь лежит в поле user как JSON-строка
+    user_raw = parsed.get("user")
+    if user_raw:
+        try:
+            u = json.loads(user_raw)
+            if isinstance(u, dict) and u.get("id"):
+                return {
+                    "id": int(u["id"]),
+                    "username": u.get("username"),
+                    "first_name": u.get("first_name"),
+                    "photo_url": u.get("photo_url"),
+                }
+        except Exception:
+            pass
+    # На случай тестовых/кастомных данных с плоскими полями
+    if parsed.get("id"):
+        return {
+            "id": int(parsed["id"]),
+            "username": parsed.get("username"),
+            "first_name": parsed.get("first_name"),
+            "photo_url": parsed.get("photo_url"),
+        }
+    raise HTTPException(401, "Не удалось определить пользователя Telegram")
+
+def device_to_tg_id(device_id: str) -> int:
+    h = hashlib.md5(device_id.encode("utf-8")).hexdigest()[:12]
+    return -(int(h, 16) + 1)  # всегда отрицательный и уникальный для устройства
+
 def current_user(
     x_init_data: Optional[str] = Header(None, alias="X-Init-Data"),
+    x_device_id: Optional[str] = Header(None, alias="X-Device-Id"),
     db: Session = Depends(get_db),
 ) -> User:
-    token = os.getenv("BOT_TOKEN", "test")
-    dev_mode = os.getenv("DEV_MODE", "1") == "1"
+    token = os.getenv("BOT_TOKEN", "").strip()
 
     if x_init_data:
         try:
-            data = verify_init_data(x_init_data, token)
-        except HTTPException:
-            if dev_mode:
-                data = dict(parse_qsl(x_init_data, keep_blank_values=True))
+            if token and token != "test":
+                parsed = verify_init_data(x_init_data, token)
             else:
-                raise
-        tg_id = int(data.get("id") or 0)
+                parsed = dict(parse_qsl(x_init_data, keep_blank_values=True))
+                parsed.pop("hash", None)
+            info = extract_tg_user(parsed)
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(401, f"Ошибка initData: {e}")
+
+        tg_id = info["id"]
         u = db.exec(select(User).where(User.telegram_id == tg_id)).first()
         if not u:
             u = User(
                 telegram_id=tg_id,
-                username=data.get("username"),
-                first_name=data.get("first_name"),
-                photo_url=data.get("photo_url"),
+                username=info.get("username"),
+                first_name=info.get("first_name"),
+                photo_url=info.get("photo_url"),
+            )
+            db.add(u); db.commit(); db.refresh(u)
+        else:
+            # обновим профиль, если поменялся
+            changed = False
+            for k in ("username", "first_name", "photo_url"):
+                if info.get(k) and getattr(u, k) != info.get(k):
+                    setattr(u, k, info.get(k))
+                    changed = True
+            if changed:
+                db.add(u); db.commit(); db.refresh(u)
+        return u
+
+    if x_device_id:
+        tg_id = device_to_tg_id(x_device_id)
+        u = db.exec(select(User).where(User.telegram_id == tg_id)).first()
+        if not u:
+            u = User(
+                telegram_id=tg_id,
+                username=f"guest_{x_device_id[:6]}",
+                first_name="Гость",
             )
             db.add(u); db.commit(); db.refresh(u)
         return u
 
-    if dev_mode:
-        u = db.exec(select(User).where(User.telegram_id == 0)).first()
-        if not u:
-            u = User(telegram_id=0, first_name="Тестер", username="dev")
-            db.add(u); db.commit(); db.refresh(u)
-        return u
     raise HTTPException(401, "Открой через Telegram")
 
 def save_option(db: Session, user_id: int, category: str, value: str):
@@ -899,10 +948,36 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
 <script>
 const tg = window.Telegram?.WebApp;
 if (tg) { tg.ready(); tg.expand(); }
+
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function getInitData() {
+  if (tg && tg.initData) return tg.initData;
+  try {
+    const hash = window.location.hash || '';
+    const m = hash.match(/tgWebAppData=([^&]+)/);
+    if (m) return decodeURIComponent(m[1]);
+    const search = window.location.search || '';
+    const m2 = search.match(/tgWebAppData=([^&]+)/);
+    if (m2) return decodeURIComponent(m2[1]);
+  } catch (e) {}
+  return '';
+}
+
+function getDeviceId() {
+  let id = localStorage.getItem('tea_device_id');
+  if (!id) {
+    id = 'dev_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    localStorage.setItem('tea_device_id', id);
+  }
+  return id;
+}
+
 const headers = () => {
   const h = {"Content-Type": "application/json"};
-  if (tg && tg.initData) h["X-Init-Data"] = tg.initData;
+  const initData = getInitData();
+  if (initData) h["X-Init-Data"] = initData;
+  h["X-Device-Id"] = getDeviceId();
   return h;
 };
 

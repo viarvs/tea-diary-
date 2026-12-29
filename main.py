@@ -685,7 +685,8 @@ def summary_year(
         "type": "year", "year": year,
         "title": f"Итоги {year} года", "data": data,
     }
-    def _photo_ref_from_url(url):
+
+def _photo_ref_from_url(url):
     if not url: return None
     if url.startswith("/api/photos/"):
         try:
@@ -1230,7 +1231,6 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- Профиль другого пользователя -->
 <div id="profile_modal" class="fullscreen-page">
   <div class="wrap">
     <div class="card">
@@ -1243,12 +1243,10 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- Просмотр чаепития -->
 <div id="detail_modal" class="modal" style="z-index:1100">
   <div class="wrap" id="detail_content"></div>
 </div>
 
-<!-- Завершение чаепития -->
 <div id="finish_modal" class="modal" style="z-index:1200">
   <div class="wrap">
     <div class="card">
@@ -1293,7 +1291,6 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- Итоги месяца / года -->
 <div id="summary_modal" class="modal" style="z-index:1300">
   <div class="wrap" id="summary_content"></div>
 </div>
@@ -1347,7 +1344,8 @@ let SESSIONS_CACHE = {};
 let profileUid = null;
 
 function cacheSessions(rows) {
-  if (Array.isArray(rows)) rows.forEach(s => { SESSIONS_CACHE[s.id] = 
+  if (Array.isArray(rows)) rows.forEach(s => { SESSIONS_CACHE[s.id] = s; });
+}
 
 async function loadMe() {
   try {
@@ -1357,7 +1355,6 @@ async function loadMe() {
   const bs = document.getElementById('backup_section');
   if (bs) bs.style.display = CURRENT_USER.is_owner ? 'block' : 'none';
 }
-
 
 let OPTIONS = {tea_type:[], vessel:[], location:[], mood:[]};
 const BASE = {
@@ -1391,7 +1388,6 @@ async function fetchOptions() {
   } catch (e) {}
 }
 
-/* ===== СЖАТИЕ И ЗАГРУЗКА ФОТО ===== */
 function compressImage(file, maxSize = 1000, quality = 0.78) {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -1674,7 +1670,6 @@ async function nextStep(){
     return;
   }
 
-  // Если ещё идёт загрузка фото — дождёмся
   if (wiz.uploading && wiz.uploadPromise) {
     const btn = document.getElementById('wiz_next');
     if (btn) btn.disabled = true;
@@ -2224,6 +2219,7 @@ async function checkAutoSummaries() {
     }
   } catch (e) {}
 }
+
 async function exportBackup() {
   const r = await fetch('/api/backup/export', {headers: headers()});
   if (!r.ok) { alert('Ошибка экспорта: ' + await r.text()); return; }
@@ -2262,6 +2258,7 @@ async function importBackup(inp) {
   await loadAll();
   inp.value = '';
 }
+
 function go(name){
   document.getElementById('profile_modal').classList.remove('show');
   closeDetailModal();

@@ -1,8 +1,8 @@
 from datetime import datetime, timezone, timedelta
 from typing import Optional
-import os, hmac, hashlib, time, threading, sqlite3, json
+import os, hmac, hashlib, time, threading, sqlite3, json, base64
 from urllib.parse import parse_qsl
-from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File
+from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, FileResponse
 from pydantic import BaseModel
@@ -34,6 +34,12 @@ class User(SQLModel, table=True):
     first_name: Optional[str] = None
     photo_url: Optional[str] = None
     is_owner: bool = Field(default=False)
+
+class Photo(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    mime: str = Field(default="image/jpeg")
+    data_b64: str
+    created_at: datetime = Field(default_factory=datetime.utcnow, sa_type=DateTime(timezone=False))
 
 class TeaSession(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -239,6 +245,25 @@ def save_option(db: Session, user_id: int, category: str, value: str):
         db.add(CustomOption(user_id=user_id, category=category, value=v))
         db.commit()
 
+def delete_photo_by_url(db: Session, photo_url: Optional[str]):
+    if not photo_url:
+        return
+    if photo_url.startswith("/api/photos/"):
+        try:
+            pid = int(photo_url.split("/api/photos/")[1].split("?")[0])
+            p = db.get(Photo, pid)
+            if p:
+                db.delete(p)
+        except Exception:
+            pass
+    elif photo_url.startswith("/uploads/"):
+        p = os.path.join("uploads", os.path.basename(photo_url))
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except Exception:
+            pass
+
 def session_out(s: TeaSession, viewer: Optional[User] = None):
     dur = int((s.ended_at - s.started_at).total_seconds()) if s.ended_at else None
     is_mine = bool(viewer and s.user_id == viewer.id)
@@ -393,13 +418,30 @@ def me(u: User = Depends(current_user)):
     }
 
 @app.post("/api/upload")
-async def upload_photo(file: UploadFile = File(...)):
-    ext = os.path.splitext(file.filename or "img.jpg")[1] or ".jpg"
-    name = f"{int(time.time()*1000)}{ext}"
-    path = os.path.join("uploads", name)
-    with open(path, "wb") as f:
-        f.write(await file.read())
-    return {"url": f"/uploads/{name}"}
+async def upload_photo(file: UploadFile = File(...), db: Session = Depends(get_db)):
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(400, "Пустой файл")
+    if len(raw) > 8 * 1024 * 1024:
+        raise HTTPException(413, "Файл слишком большой (макс 8 МБ)")
+    mime = (file.content_type or "image/jpeg").lower()
+    if not mime.startswith("image/"):
+        mime = "image/jpeg"
+    b64 = base64.b64encode(raw).decode("ascii")
+    p = Photo(mime=mime, data_b64=b64)
+    db.add(p); db.commit(); db.refresh(p)
+    return {"url": f"/api/photos/{p.id}"}
+
+@app.get("/api/photos/{pid}")
+def get_photo(pid: int, db: Session = Depends(get_db)):
+    p = db.get(Photo, pid)
+    if not p:
+        raise HTTPException(404)
+    try:
+        data = base64.b64decode(p.data_b64)
+    except Exception:
+        raise HTTPException(500)
+    return Response(content=data, media_type=p.mime, headers={"Cache-Control": "public, max-age=31536000"})
 
 @app.get("/uploads/{name}")
 def get_upload(name: str):
@@ -458,6 +500,8 @@ def finish_session(
         if body.notes is not None:
             s.notes = body.notes
         if body.photo_url:
+            if s.photo_url and s.photo_url != body.photo_url:
+                delete_photo_by_url(db, s.photo_url)
             s.photo_url = body.photo_url
     db.add(s); db.commit(); db.refresh(s)
     return session_out(s, u)
@@ -469,13 +513,7 @@ def delete_session(sid: int, u: User = Depends(current_user), db: Session = Depe
         raise HTTPException(404)
     if s.user_id != u.id and not u.is_owner:
         raise HTTPException(403, "Можно удалять только свои чаепития")
-    if s.photo_url and s.photo_url.startswith("/uploads/"):
-        p = os.path.join("uploads", os.path.basename(s.photo_url))
-        try:
-            if os.path.exists(p):
-                os.remove(p)
-        except Exception:
-            pass
+    delete_photo_by_url(db, s.photo_url)
     db.delete(s); db.commit()
     return {"ok": True}
 
@@ -540,13 +578,7 @@ def delete_user(uid: int, u: User = Depends(current_user), db: Session = Depends
         raise HTTPException(404)
     sessions = db.exec(select(TeaSession).where(TeaSession.user_id == uid)).all()
     for s in sessions:
-        if s.photo_url and s.photo_url.startswith("/uploads/"):
-            p = os.path.join("uploads", os.path.basename(s.photo_url))
-            try:
-                if os.path.exists(p):
-                    os.remove(p)
-            except Exception:
-                pass
+        delete_photo_by_url(db, s.photo_url)
         db.delete(s)
     opts = db.exec(select(CustomOption).where(CustomOption.user_id == uid)).all()
     for o in opts:
@@ -905,6 +937,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   .search-box::before { content: "🔍"; position: absolute; left: 12px; top: 12px; font-size: 15px; opacity: .65; }
   .timer { font-family: "Playfair Display", serif; font-size: 23px; color: var(--gold2); font-weight: 700; letter-spacing: .5px; }
   .photo-prev { width: 100%; border-radius: 11px; margin-top: 10px; border: 1px solid rgba(232,184,75,.35); max-height: 220px; object-fit: cover; }
+  .uploading-text { color: var(--gold2); font-size: 14px; margin-top: 8px; font-style: italic; }
 
   .stars { display: flex; gap: 10px; justify-content: center; padding: 8px 0 4px; }
   .star {
@@ -1011,7 +1044,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   </div>
 
   <div id="page-users" class="page">
-    <div class="section-title">Другие чайники</div>
+    <div class="section-title">Люди</div>
     <div class="search-box">
       <input id="user_search" placeholder="Поиск по нику / имени..." oninput="loadUsers()">
     </div>
@@ -1034,7 +1067,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- Профиль другого пользователя (полноэкранное окно) -->
+<!-- Профиль другого пользователя -->
 <div id="profile_modal" class="fullscreen-page">
   <div class="wrap">
     <div class="card">
@@ -1047,7 +1080,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- Просмотр чаепития (окно) -->
+<!-- Просмотр чаепития -->
 <div id="detail_modal" class="modal" style="z-index:1100">
   <div class="wrap" id="detail_content"></div>
 </div>
@@ -1092,7 +1125,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
       <input type="file" accept="image/*" onchange="uploadFinishPhoto(this)">
       <div id="finish_photo_prev"></div>
 
-      <button class="btn" onclick="submitFinish()">Завершить и сохранить</button>
+      <button class="btn" id="finish_submit_btn" onclick="submitFinish()">Завершить и сохранить</button>
     </div>
   </div>
 </div>
@@ -1193,6 +1226,48 @@ async function fetchOptions() {
   } catch (e) {}
 }
 
+/* ===== СЖАТИЕ И ЗАГРУЗКА ФОТО ===== */
+function compressImage(file, maxSize = 1000, quality = 0.78) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      let w = img.width, h = img.height;
+      if (!w || !h) return reject(new Error('Пустое изображение'));
+      if (Math.max(w, h) > maxSize) {
+        const k = maxSize / Math.max(w, h);
+        w = Math.round(w * k);
+        h = Math.round(h * k);
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      canvas.toBlob(blob => {
+        if (!blob) return reject(new Error('Не удалось сжать фото'));
+        resolve(blob);
+      }, 'image/jpeg', quality);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Не удалось прочитать фото')); };
+    img.src = url;
+  });
+}
+
+async function uploadCompressed(file) {
+  const blob = await compressImage(file);
+  const fd = new FormData();
+  fd.append('file', blob, 'photo.jpg');
+  const r = await fetch('/api/upload', { method: 'POST', body: fd });
+  if (!r.ok) {
+    const txt = await r.text();
+    throw new Error('Сервер вернул ' + r.status + ': ' + txt);
+  }
+  const j = await r.json();
+  if (!j.url) throw new Error('Сервер не вернул URL фото');
+  return j.url;
+}
+
 let wiz = null;
 let activeTimer = null;
 
@@ -1214,7 +1289,7 @@ function startWizard(mode) {
     vessel_type: "", vessel_note: "", vessel_saved: "",
     location: "", custom_location: "",
     mood: "", custom_mood: "",
-    notes: "", photo_url: null,
+    notes: "", photo_url: null, uploading: false, uploadPromise: null,
     rating: null, brew_method: "", brew_temp: "", brew_details: "",
     started_at: mode === 'done' ? nowLocalInput(-30) : nowLocalInput(0),
     ended_at: nowLocalInput(0),
@@ -1355,7 +1430,7 @@ function renderWizard() {
 
       <label>Фото</label>
       <input type="file" accept="image/*" onchange="uploadWizardPhoto(this)">
-      <div id="w_photo_prev">${wiz.photo_url ? `<img class="photo-prev" src="${wiz.photo_url}">` : ''}</div>
+      <div id="w_photo_prev">${wiz.photo_url ? `<img class="photo-prev" src="${wiz.photo_url}" onerror="this.style.display='none'">` : ''}</div>
     `;
     renderWizMood();
   }
@@ -1382,14 +1457,27 @@ function pickWizBrew(v){ wiz.brew_method = v; renderWizard(); }
 function prevStep(){ if (wiz && wiz.step > 0) { wiz.step--; renderWizard(); } }
 
 async function uploadWizardPhoto(inp){
-  const f = inp.files[0]; if (!f) return;
-  const fd = new FormData(); fd.append('file', f);
-  const r = await fetch('/api/upload', { method: 'POST', body: fd });
-  if (!r.ok) { alert('Ошибка загрузки фото'); return; }
-  const j = await r.json();
-  wiz.photo_url = j.url;
+  const f = inp.files[0]; if (!f || !wiz) return;
+  wiz.uploading = true;
+  wiz.photo_url = null;
   const box = document.getElementById('w_photo_prev');
-  if (box) box.innerHTML = `<img class="photo-prev" src="${j.url}">`;
+  if (box) box.innerHTML = '<div class="uploading-text">Сжимаю и загружаю фото…</div>';
+  wiz.uploadPromise = uploadCompressed(f)
+    .then(url => {
+      if (!wiz) return;
+      wiz.photo_url = url;
+      const b = document.getElementById('w_photo_prev');
+      if (b) b.innerHTML = `<img class="photo-prev" src="${url}" onerror="this.style.display='none'">`;
+    })
+    .catch(e => {
+      alert('Ошибка загрузки фото: ' + e.message);
+      const b = document.getElementById('w_photo_prev');
+      if (b) b.innerHTML = '';
+    })
+    .finally(() => {
+      if (wiz) wiz.uploading = false;
+    });
+  await wiz.uploadPromise;
 }
 
 async function nextStep(){
@@ -1419,6 +1507,14 @@ async function nextStep(){
     wiz.step++;
     renderWizard();
     return;
+  }
+
+  // Если ещё идёт загрузка фото — дождёмся
+  if (wiz.uploading && wiz.uploadPromise) {
+    const btn = document.getElementById('wiz_next');
+    if (btn) btn.disabled = true;
+    await wiz.uploadPromise;
+    if (btn) btn.disabled = false;
   }
 
   const finalTea = wiz.tea_type === 'Другое' ? wiz.custom_tea_type.trim() : wiz.tea_type;
@@ -1502,7 +1598,7 @@ async function finishSession(id){
 let finishState = {
   session: null, rating: null, mood: "", custom_mood: "",
   brew_method: "", brew_temp: "", brew_details: "",
-  photo_url: null, notes: "",
+  photo_url: null, notes: "", uploading: false, uploadPromise: null,
 };
 
 function openFinishModal(session) {
@@ -1515,12 +1611,15 @@ function openFinishModal(session) {
     brew_details: session.brew_details || "",
     photo_url: null,
     notes: session.notes || "",
+    uploading: false, uploadPromise: null,
   };
   document.getElementById('finish_sub').textContent = `${session.tea_name} · ${session.tea_type}`;
   document.getElementById('finish_brew_temp').value = finishState.brew_temp || '';
   document.getElementById('finish_brew_details').value = finishState.brew_details || '';
   document.getElementById('finish_notes').value = finishState.notes || '';
   document.getElementById('finish_photo_prev').innerHTML = '';
+  const fileInp = document.querySelector('#finish_modal input[type="file"]');
+  if (fileInp) fileInp.value = '';
   renderFinishStars();
   renderFinishMood();
   renderFinishBrew();
@@ -1596,16 +1695,37 @@ function pickFinishBrew(m) {
 
 async function uploadFinishPhoto(inp) {
   const f = inp.files[0]; if (!f) return;
-  const fd = new FormData(); fd.append('file', f);
-  const r = await fetch('/api/upload', { method: 'POST', body: fd });
-  if (!r.ok) { alert('Ошибка загрузки фото'); return; }
-  const j = await r.json();
-  finishState.photo_url = j.url;
-  document.getElementById('finish_photo_prev').innerHTML = `<img class="photo-prev" src="${j.url}">`;
+  finishState.uploading = true;
+  finishState.photo_url = null;
+  const box = document.getElementById('finish_photo_prev');
+  if (box) box.innerHTML = '<div class="uploading-text">Сжимаю и загружаю фото…</div>';
+  finishState.uploadPromise = uploadCompressed(f)
+    .then(url => {
+      finishState.photo_url = url;
+      const b = document.getElementById('finish_photo_prev');
+      if (b) b.innerHTML = `<img class="photo-prev" src="${url}" onerror="this.style.display='none'">`;
+    })
+    .catch(e => {
+      alert('Ошибка загрузки фото: ' + e.message);
+      const b = document.getElementById('finish_photo_prev');
+      if (b) b.innerHTML = '';
+    })
+    .finally(() => {
+      finishState.uploading = false;
+    });
+  await finishState.uploadPromise;
 }
 
 async function submitFinish() {
   if (!finishState.session) return;
+
+  if (finishState.uploading && finishState.uploadPromise) {
+    const btn = document.getElementById('finish_submit_btn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Ждём загрузку фото…'; }
+    await finishState.uploadPromise;
+    if (btn) { btn.disabled = false; btn.textContent = 'Завершить и сохранить'; }
+  }
+
   let finalMood = finishState.mood;
   if (finalMood === 'Другое') {
     const cm = (document.getElementById('finish_custom_mood')?.value || '').trim();
@@ -1689,7 +1809,7 @@ function sessionCard(s){
       ${extra.length ? `<div class="muted" style="margin-top:2px">☕ ${esc(extra.join(' — '))}</div>` : ''}
       <div class="muted" style="margin-top:2px">${fmtTime(s.started_at)}${s.ended_at ? ' — ' + fmtTime(s.ended_at) : ''}</div>
       ${s.notes ? `<div style="margin-top:8px;font-size:15px;line-height:1.4">${esc(s.notes)}</div>` : ''}
-      ${s.photo_url ? `<img src="${esc(s.photo_url)}">` : ''}
+      ${s.photo_url ? `<img src="${esc(s.photo_url)}" onerror="this.style.display='none'">` : ''}
     </div>`;
 }
 
@@ -1778,7 +1898,7 @@ async function loadUsers(){
     ? users.map(u => `
         <div class="item row">
           <div style="flex:1" onclick="openProfile(${u.id})">
-            <div class="tea-name">${esc(u.first_name || u.username || 'Чайник')}${u.is_owner ? ' 👑' : ''}</div>
+            <div class="tea-name">${esc(u.first_name || u.username || 'Пользователь')}${u.is_owner ? ' 👑' : ''}</div>
             <div class="muted">@${esc(u.username || '—')}</div>
           </div>
           ${CURRENT_USER.is_owner ? `<button class="del-btn" onclick="event.stopPropagation(); deleteUser(${u.id}, '${esc((u.first_name || u.username || 'пользователя').replace(/'/g,"\\'"))}')" title="Удалить пользователя">🗑</button>` : ''}
@@ -1795,7 +1915,7 @@ async function openProfile(uid){
   const p = await r.json();
   cacheSessions(p.sessions);
   const canDelUser = CURRENT_USER.is_owner;
-  const uname = p.user.first_name || p.user.username || 'Профиль';
+  const uname = p.user.first_name || p.user.username || 'Пользователь';
   document.getElementById('prof_title').textContent = uname;
   document.getElementById('profile_body').innerHTML = `
     <div class="stat-row"><span>Всего чаепитий</span><b>${p.stats.total}</b></div>
@@ -1844,7 +1964,7 @@ function openSessionDetail(id){
       <div class="stars" style="justify-content:flex-start;padding:10px 0 0">
         ${[1,2,3,4,5].map(i => `<span class="star ${i <= (s.rating || 0) ? 'on' : ''}" style="font-size:26px;cursor:default">★</span>`).join('')}
       </div>
-      ${s.photo_url ? `<img src="${esc(s.photo_url)}" style="width:100%;border-radius:14px;margin-top:12px;border:1px solid var(--line)">` : ''}
+      ${s.photo_url ? `<img src="${esc(s.photo_url)}" style="width:100%;border-radius:14px;margin-top:12px;border:1px solid var(--line)" onerror="this.style.display='none'">` : ''}
       <div class="divider"></div>
       <div class="stat-row"><span>Место</span><b>${esc(s.location || '—')}</b></div>
       <div class="stat-row"><span>Настроение</span><b>${esc(s.mood || '—')}</b></div>
@@ -1889,7 +2009,7 @@ function renderSummaryCard(sum) {
     </div>`;
   }).join('');
   const photosHtml = d.photos && d.photos.length
-    ? `<div class="card"><div class="section-title">Фото периода</div><div class="photo-grid">${d.photos.map(u => `<img src="${esc(u)}">`).join('')}</div></div>`
+    ? `<div class="card"><div class="section-title">Фото периода</div><div class="photo-grid">${d.photos.map(u => `<img src="${esc(u)}" onerror="this.style.display='none'">`).join('')}</div></div>`
     : '';
   return `
     <div class="summary-hero">

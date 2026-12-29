@@ -1347,15 +1347,17 @@ let SESSIONS_CACHE = {};
 let profileUid = null;
 
 function cacheSessions(rows) {
-  if (Array.isArray(rows)) rows.forEach(s => { SESSIONS_CACHE[s.id] = s; });
-}
+  if (Array.isArray(rows)) rows.forEach(s => { SESSIONS_CACHE[s.id] = 
 
 async function loadMe() {
   try {
     const r = await fetch('/api/me', {headers: headers()});
     if (r.ok) CURRENT_USER = await r.json();
   } catch (e) {}
+  const bs = document.getElementById('backup_section');
+  if (bs) bs.style.display = CURRENT_USER.is_owner ? 'block' : 'none';
 }
+
 
 let OPTIONS = {tea_type:[], vessel:[], location:[], mood:[]};
 const BASE = {

@@ -1195,6 +1195,14 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
       <button class="btn sec" onclick="openMonthSummary()">📅 Итоги текущего месяца</button>
       <button class="btn sec" onclick="openYearSummary()">🏮 Итоги текущего года</button>
     </div>
+    <div class="card" id="backup_section" style="display:none">
+      <div class="section-title" style="margin-top:0">Резервная копия</div>
+      <div class="muted">Скачай все записи в JSON перед переездом на новую базу.</div>
+      <button class="btn sec" onclick="exportBackup()">⬇️ Скачать резервную копию</button>
+      <label>Импортировать из JSON</label>
+      <input type="file" accept=".json,application/json" onchange="importBackup(this)">
+      <div id="backup_status" class="muted" style="margin-top:8px"></div>
+    </div>
     <div id="stats_box"></div>
   </div>
 

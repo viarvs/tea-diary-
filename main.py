@@ -685,6 +685,161 @@ def summary_year(
         "type": "year", "year": year,
         "title": f"Итоги {year} года", "data": data,
     }
+    def _photo_ref_from_url(url):
+    if not url: return None
+    if url.startswith("/api/photos/"):
+        try:
+            pid = int(url.split("/api/photos/")[1].split("?")[0])
+            return f"id:{pid}"
+        except Exception:
+            return None
+    if url.startswith("/uploads/"):
+        return f"upload:{os.path.basename(url)}"
+    return None
+
+@app.get("/api/backup/export")
+def backup_export(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    if not u.is_owner:
+        raise HTTPException(403, "Только владелец может делать резервную копию")
+    all_users = db.exec(select(User)).all()
+    all_sessions = db.exec(select(TeaSession)).all()
+    all_options = db.exec(select(CustomOption)).all()
+    all_photos = db.exec(select(Photo)).all()
+    photos_out = {}
+    for p in all_photos:
+        photos_out[f"id:{p.id}"] = {"mime": p.mime, "data_b64": p.data_b64}
+    for s in all_sessions:
+        if s.photo_url and s.photo_url.startswith("/uploads/"):
+            fname = os.path.basename(s.photo_url)
+            key = f"upload:{fname}"
+            if key not in photos_out:
+                path = os.path.join("uploads", fname)
+                if os.path.exists(path):
+                    try:
+                        with open(path, "rb") as f:
+                            raw = f.read()
+                        photos_out[key] = {"mime": "image/jpeg", "data_b64": base64.b64encode(raw).decode("ascii")}
+                    except Exception:
+                        pass
+    users_out = [{
+        "telegram_id": usr.telegram_id,
+        "username": usr.username,
+        "first_name": usr.first_name,
+        "photo_url": usr.photo_url,
+        "is_owner": usr.is_owner,
+    } for usr in all_users]
+    sessions_out = []
+    for s in all_sessions:
+        owner = db.get(User, s.user_id)
+        if not owner: continue
+        sessions_out.append({
+            "telegram_id": owner.telegram_id,
+            "tea_type": s.tea_type, "tea_name": s.tea_name,
+            "vessel": s.vessel, "location": s.location,
+            "mood": s.mood or "",
+            "started_at": s.started_at.isoformat() if s.started_at else None,
+            "ended_at": s.ended_at.isoformat() if s.ended_at else None,
+            "notes": s.notes, "is_public": s.is_public,
+            "rating": s.rating, "brew_method": s.brew_method,
+            "brew_temp": s.brew_temp, "brew_details": s.brew_details,
+            "photo_ref": _photo_ref_from_url(s.photo_url),
+        })
+    options_out = []
+    for o in all_options:
+        owner = db.get(User, o.user_id)
+        if not owner: continue
+        options_out.append({"telegram_id": owner.telegram_id, "category": o.category, "value": o.value})
+    return {
+        "version": 1,
+        "exported_at": datetime.utcnow().isoformat(),
+        "users": users_out, "sessions": sessions_out,
+        "options": options_out, "photos": photos_out,
+    }
+
+@app.post("/api/backup/import")
+def backup_import(payload: dict, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    if not u.is_owner:
+        raise HTTPException(403, "Только владелец может импортировать данные")
+    photos_data = payload.get("photos", {}) or {}
+    new_photo_urls = {}
+    for ref, pdata in photos_data.items():
+        try:
+            p = Photo(mime=pdata.get("mime", "image/jpeg"), data_b64=pdata["data_b64"])
+            db.add(p); db.commit(); db.refresh(p)
+            new_photo_urls[ref] = f"/api/photos/{p.id}"
+        except Exception as e:
+            print("IMPORT PHOTO ERROR:", ref, e)
+    user_map = {}
+    for udata in payload.get("users", []) or []:
+        tg_id = udata.get("telegram_id")
+        if tg_id is None: continue
+        usr = db.exec(select(User).where(User.telegram_id == tg_id)).first()
+        if not usr:
+            usr = User(
+                telegram_id=tg_id,
+                username=udata.get("username"),
+                first_name=udata.get("first_name"),
+                photo_url=udata.get("photo_url"),
+                is_owner=udata.get("is_owner", False),
+            )
+            db.add(usr); db.commit(); db.refresh(usr)
+        user_map[tg_id] = usr
+    imported, skipped = 0, 0
+    for sdata in payload.get("sessions", []) or []:
+        tg_id = sdata.get("telegram_id")
+        usr = user_map.get(tg_id)
+        if not usr: skipped += 1; continue
+        started_str = sdata.get("started_at")
+        if not started_str: skipped += 1; continue
+        try:
+            started_dt = datetime.fromisoformat(started_str)
+        except Exception:
+            skipped += 1; continue
+        existing = db.exec(select(TeaSession).where(
+            TeaSession.user_id == usr.id,
+            TeaSession.tea_name == sdata.get("tea_name", ""),
+            TeaSession.started_at == started_dt,
+        )).first()
+        if existing: skipped += 1; continue
+        ended_dt = None
+        if sdata.get("ended_at"):
+            try: ended_dt = datetime.fromisoformat(sdata["ended_at"])
+            except Exception: pass
+        new_photo_url = new_photo_urls.get(sdata.get("photo_ref")) if sdata.get("photo_ref") else None
+        s = TeaSession(
+            user_id=usr.id,
+            tea_type=sdata.get("tea_type", "Другое"),
+            tea_name=sdata.get("tea_name", ""),
+            vessel=sdata.get("vessel", ""),
+            location=sdata.get("location", ""),
+            mood=sdata.get("mood") or "",
+            started_at=started_dt, ended_at=ended_dt,
+            notes=sdata.get("notes"), photo_url=new_photo_url,
+            is_public=sdata.get("is_public", True),
+            rating=sdata.get("rating"), brew_method=sdata.get("brew_method"),
+            brew_temp=sdata.get("brew_temp"), brew_details=sdata.get("brew_details"),
+        )
+        db.add(s); imported += 1
+    db.commit()
+    for odata in payload.get("options", []) or []:
+        tg_id = odata.get("telegram_id")
+        usr = user_map.get(tg_id)
+        if not usr: continue
+        existing = db.exec(select(CustomOption).where(
+            CustomOption.user_id == usr.id,
+            CustomOption.category == odata.get("category", ""),
+            CustomOption.value == odata.get("value", ""),
+        )).first()
+        if not existing:
+            db.add(CustomOption(user_id=usr.id, category=odata.get("category", ""), value=odata.get("value", "")))
+    db.commit()
+    return {
+        "ok": True,
+        "sessions_imported": imported,
+        "sessions_skipped": skipped,
+        "users": len(user_map),
+        "photos": len(new_photo_urls),
+    }
 
 @app.get("/", response_class=HTMLResponse)
 def index():

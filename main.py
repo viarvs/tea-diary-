@@ -2222,7 +2222,44 @@ async function checkAutoSummaries() {
     }
   } catch (e) {}
 }
+async function exportBackup() {
+  const r = await fetch('/api/backup/export', {headers: headers()});
+  if (!r.ok) { alert('Ошибка экспорта: ' + await r.text()); return; }
+  const data = await r.json();
+  if (!data.sessions.length && !data.users.length) {
+    if (!confirm('В базе нет записей. Скачать пустую копию?')) return;
+  }
+  const blob = new Blob([JSON.stringify(data)], {type: 'application/json'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  const date = new Date().toISOString().slice(0,10);
+  a.download = `tea-diary-backup-${date}.json`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  document.getElementById('backup_status').textContent =
+    `Скачано: ${data.sessions.length} чаепитий, ${data.users.length} пользователей, ${Object.keys(data.photos).length} фото`;
+}
 
+async function importBackup(inp) {
+  const f = inp.files[0]; if (!f) return;
+  const text = await f.text();
+  let data;
+  try { data = JSON.parse(text); } catch (e) { alert('Некорректный JSON: ' + e.message); return; }
+  if (!confirm('Импортировать данные? Существующие записи не удалятся, дубликаты будут пропущены.')) return;
+  const r = await fetch('/api/backup/import', {
+    method: 'POST', headers: headers(), body: JSON.stringify(data)
+  });
+  if (!r.ok) { alert('Ошибка импорта: ' + await r.text()); return; }
+  const j = await r.json();
+  document.getElementById('backup_status').textContent =
+    `Импортировано: чаепитий ${j.sessions_imported}, пропущено дублей ${j.sessions_skipped}, пользователей ${j.users}, фото ${j.photos}`;
+  await loadMe();
+  await loadAll();
+  inp.value = '';
+}
 function go(name){
   document.getElementById('profile_modal').classList.remove('show');
   closeDetailModal();

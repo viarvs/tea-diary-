@@ -376,12 +376,10 @@ def migrate_sqlite():
             return
         con = sqlite3.connect(path)
         cur = con.cursor()
-
         cur.execute('PRAGMA table_info("user")')
         ucols = {r[1] for r in cur.fetchall()}
         if ucols and "is_owner" not in ucols:
             cur.execute('ALTER TABLE "user" ADD COLUMN is_owner BOOLEAN DEFAULT 0')
-
         cur.execute("PRAGMA table_info(teasession)")
         cols = {r[1] for r in cur.fetchall()}
         if cols:
@@ -391,7 +389,6 @@ def migrate_sqlite():
             ]:
                 if col not in cols:
                     cur.execute(f"ALTER TABLE teasession ADD COLUMN {col} {typ}")
-
         con.commit()
         con.close()
     except Exception as e:
@@ -1074,7 +1071,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
     cursor: pointer;
   }
   .item.active-session { border-color: var(--gold2); box-shadow: 0 0 0 1px rgba(232,184,75,.35), 0 8px 22px rgba(230,59,46,.2); }
-  .item img { width: 100%; border-radius: 11px; margin-top: 9px; max-height: 230px; object-fit: cover; border: 1px solid rgba(232,184,75,.3); }
+  .item img { width: 100%; border-radius: 11px; margin-top: 9px; max-height: 230px; object-fit: cover; border: 1px solid rgba(232,184,75,.3); cursor: zoom-in; }
   .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .muted { color: var(--muted); font-size: 13px; }
   .tea-name { font-family: "Playfair Display", serif; font-size: 18px; font-weight: 700; color: var(--gold2); }
@@ -1155,7 +1152,22 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   .crit-row .num { font-family: "Playfair Display", serif; color: var(--gold2); font-weight: 700; }
 
   .photo-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
-  .photo-grid img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 8px; border: 1px solid rgba(232,184,75,.3); }
+  .photo-grid img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 8px; border: 1px solid rgba(232,184,75,.3); cursor: zoom-in; }
+
+  .img-modal {
+    position: fixed; inset: 0; z-index: 2000;
+    background: rgba(0,0,0,0.95);
+    display: none; align-items: center; justify-content: center;
+    padding: 16px;
+  }
+  .img-modal.show { display: flex; }
+  .img-modal img { max-width: 100%; max-height: 90vh; border-radius: 12px; border: 1px solid rgba(232,184,75,.35); object-fit: contain; }
+  .img-close {
+    position: absolute; top: 16px; right: 16px;
+    background: rgba(20,35,28,0.9); border: 1px solid rgba(232,184,75,.4);
+    color: var(--gold2); border-radius: 12px; padding: 8px 12px;
+    font-size: 18px; cursor: pointer;
+  }
 </style>
 </head>
 <body>
@@ -1195,14 +1207,9 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
       <div class="section-title" style="margin-top:0">Итоги периодов</div>
       <button class="btn sec" onclick="openMonthSummary()">📅 Итоги текущего месяца</button>
       <button class="btn sec" onclick="openYearSummary()">🏮 Итоги текущего года</button>
-    </div>
-    <div class="card" id="backup_section" style="display:none">
-      <div class="section-title" style="margin-top:0">Резервная копия</div>
-      <div class="muted">Скачай все записи в JSON перед переездом на новую базу.</div>
-      <button class="btn sec" onclick="exportBackup()">⬇️ Скачать резервную копию</button>
-      <label>Импортировать из JSON</label>
-      <input type="file" accept=".json,application/json" onchange="importBackup(this)">
-      <div id="backup_status" class="muted" style="margin-top:8px"></div>
+      <div id="backup_button_wrap" style="display:none; margin-top:10px; text-align:center">
+        <button class="btn sec small" onclick="openBackupModal()">💾 Резервная копия</button>
+      </div>
     </div>
     <div id="stats_box"></div>
   </div>
@@ -1295,6 +1302,27 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   <div class="wrap" id="summary_content"></div>
 </div>
 
+<div id="backup_modal" class="modal" style="z-index:1400">
+  <div class="wrap">
+    <div class="card">
+      <div class="row">
+        <div class="section-title" style="margin:0">Резервная копия</div>
+        <button class="btn sec small" style="margin:0" onclick="closeBackupModal()">✕</button>
+      </div>
+      <div class="muted" style="margin-top:6px">Скачай все записи в JSON перед переездом на новую базу.</div>
+      <button class="btn sec" onclick="exportBackup()">⬇️ Скачать резервную копию</button>
+      <label>Импортировать из JSON</label>
+      <input type="file" accept=".json,application/json" onchange="importBackup(this)">
+      <div id="backup_status" class="muted" style="margin-top:8px"></div>
+    </div>
+  </div>
+</div>
+
+<div id="img_modal" class="img-modal" onclick="closeImage()">
+  <button class="img-close" onclick="event.stopPropagation(); closeImage()">✕</button>
+  <img id="img_modal_src" src="" onclick="event.stopPropagation()">
+</div>
+
 <div class="tabs">
   <button class="tab active" data-tab="home" onclick="go('home')">🏮 Главная</button>
   <button class="tab" data-tab="mine" onclick="go('mine')">📋 Мои</button>
@@ -1352,8 +1380,8 @@ async function loadMe() {
     const r = await fetch('/api/me', {headers: headers()});
     if (r.ok) CURRENT_USER = await r.json();
   } catch (e) {}
-  const bs = document.getElementById('backup_section');
-  if (bs) bs.style.display = CURRENT_USER.is_owner ? 'block' : 'none';
+  const bw = document.getElementById('backup_button_wrap');
+  if (bw) bw.style.display = CURRENT_USER.is_owner ? 'block' : 'none';
 }
 
 let OPTIONS = {tea_type:[], vessel:[], location:[], mood:[]};
@@ -1591,7 +1619,7 @@ function renderWizard() {
 
       <label>Фото</label>
       <input type="file" accept="image/*" onchange="uploadWizardPhoto(this)">
-      <div id="w_photo_prev">${wiz.photo_url ? `<img class="photo-prev" src="${wiz.photo_url}" onerror="this.style.display='none'">` : ''}</div>
+      <div id="w_photo_prev">${wiz.photo_url ? `<img class="photo-prev" src="${wiz.photo_url}" onerror="this.style.display='none'" onclick="openImage('${wiz.photo_url}')">` : ''}</div>
     `;
     renderWizMood();
   }
@@ -1628,7 +1656,7 @@ async function uploadWizardPhoto(inp){
       if (!wiz) return;
       wiz.photo_url = url;
       const b = document.getElementById('w_photo_prev');
-      if (b) b.innerHTML = `<img class="photo-prev" src="${url}" onerror="this.style.display='none'">`;
+      if (b) b.innerHTML = `<img class="photo-prev" src="${url}" onerror="this.style.display='none'" onclick="openImage('${url}')">`;
     })
     .catch(e => {
       alert('Ошибка загрузки фото: ' + e.message);
@@ -1863,7 +1891,7 @@ async function uploadFinishPhoto(inp) {
     .then(url => {
       finishState.photo_url = url;
       const b = document.getElementById('finish_photo_prev');
-      if (b) b.innerHTML = `<img class="photo-prev" src="${url}" onerror="this.style.display='none'">`;
+      if (b) b.innerHTML = `<img class="photo-prev" src="${url}" onerror="this.style.display='none'" onclick="openImage('${url}')">`;
     })
     .catch(e => {
       alert('Ошибка загрузки фото: ' + e.message);
@@ -1956,6 +1984,7 @@ function sessionCard(s){
   const extra = [];
   if (s.brew_method) extra.push(s.brew_method + (s.brew_temp ? ` · ${s.brew_temp}` : ''));
   if (s.brew_details) extra.push(s.brew_details);
+  const photoUrl = s.photo_url || '';
   return `
     <div class="item" onclick="openSessionDetail(${s.id})">
       <div class="row">
@@ -1969,7 +1998,7 @@ function sessionCard(s){
       ${extra.length ? `<div class="muted" style="margin-top:2px">☕ ${esc(extra.join(' — '))}</div>` : ''}
       <div class="muted" style="margin-top:2px">${fmtTime(s.started_at)}${s.ended_at ? ' — ' + fmtTime(s.ended_at) : ''}</div>
       ${s.notes ? `<div style="margin-top:8px;font-size:15px;line-height:1.4">${esc(s.notes)}</div>` : ''}
-      ${s.photo_url ? `<img src="${esc(s.photo_url)}" onerror="this.style.display='none'">` : ''}
+      ${photoUrl ? `<img src="${esc(photoUrl)}" onerror="this.style.display='none'" onclick="event.stopPropagation(); openImage('${esc(photoUrl)}')">` : ''}
     </div>`;
 }
 
@@ -2112,6 +2141,7 @@ function openSessionDetail(id){
   if (s.brew_method) brewLines.push(`Способ: ${esc(s.brew_method)}`);
   if (s.brew_temp) brewLines.push(`Температура: ${esc(s.brew_temp)}`);
   if (s.brew_details) brewLines.push(`Детали: ${esc(s.brew_details)}`);
+  const photoUrl = s.photo_url || '';
 
   document.getElementById('detail_content').innerHTML = `
     <div class="card">
@@ -2124,7 +2154,7 @@ function openSessionDetail(id){
       <div class="stars" style="justify-content:flex-start;padding:10px 0 0">
         ${[1,2,3,4,5].map(i => `<span class="star ${i <= (s.rating || 0) ? 'on' : ''}" style="font-size:26px;cursor:default">★</span>`).join('')}
       </div>
-      ${s.photo_url ? `<img src="${esc(s.photo_url)}" style="width:100%;border-radius:14px;margin-top:12px;border:1px solid var(--line)" onerror="this.style.display='none'">` : ''}
+      ${photoUrl ? `<img src="${esc(photoUrl)}" style="width:100%;border-radius:14px;margin-top:12px;border:1px solid var(--line);cursor:zoom-in" onerror="this.style.display='none'" onclick="openImage('${esc(photoUrl)}')">` : ''}
       <div class="divider"></div>
       <div class="stat-row"><span>Место</span><b>${esc(s.location || '—')}</b></div>
       <div class="stat-row"><span>Настроение</span><b>${esc(s.mood || '—')}</b></div>
@@ -2169,7 +2199,7 @@ function renderSummaryCard(sum) {
     </div>`;
   }).join('');
   const photosHtml = d.photos && d.photos.length
-    ? `<div class="card"><div class="section-title">Фото периода</div><div class="photo-grid">${d.photos.map(u => `<img src="${esc(u)}" onerror="this.style.display='none'">`).join('')}</div></div>`
+    ? `<div class="card"><div class="section-title">Фото периода</div><div class="photo-grid">${d.photos.map(u => `<img src="${esc(u)}" onerror="this.style.display='none'" onclick="openImage('${esc(u)}')">`).join('')}</div></div>`
     : '';
   return `
     <div class="summary-hero">
@@ -2218,6 +2248,23 @@ async function checkAutoSummaries() {
       openSummaryModal(html);
     }
   } catch (e) {}
+}
+
+function openBackupModal() {
+  document.getElementById('backup_modal').classList.add('show');
+}
+function closeBackupModal() {
+  document.getElementById('backup_modal').classList.remove('show');
+}
+
+function openImage(url) {
+  if (!url) return;
+  document.getElementById('img_modal_src').src = url;
+  document.getElementById('img_modal').classList.add('show');
+}
+function closeImage() {
+  document.getElementById('img_modal').classList.remove('show');
+  document.getElementById('img_modal_src').src = '';
 }
 
 async function exportBackup() {

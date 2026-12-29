@@ -33,6 +33,7 @@ class User(SQLModel, table=True):
     username: Optional[str] = None
     first_name: Optional[str] = None
     photo_url: Optional[str] = None
+    is_owner: bool = Field(default=False)
 
 class TeaSession(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -115,7 +116,6 @@ def verify_init_data(init_data: str, token: str) -> dict:
     return parsed
 
 def extract_tg_user(parsed: dict) -> dict:
-    # В Telegram initData пользователь лежит в поле user как JSON-строка
     user_raw = parsed.get("user")
     if user_raw:
         try:
@@ -129,7 +129,6 @@ def extract_tg_user(parsed: dict) -> dict:
                 }
         except Exception:
             pass
-    # На случай тестовых/кастомных данных с плоскими полями
     if parsed.get("id"):
         return {
             "id": int(parsed["id"]),
@@ -141,7 +140,24 @@ def extract_tg_user(parsed: dict) -> dict:
 
 def device_to_tg_id(device_id: str) -> int:
     h = hashlib.md5(device_id.encode("utf-8")).hexdigest()[:12]
-    return -(int(h, 16) + 1)  # всегда отрицательный и уникальный для устройства
+    return -(int(h, 16) + 1)
+
+def apply_owner_rules(db: Session, u: User, tg_id: int):
+    owner_env = os.getenv("OWNER_ID", "").strip()
+    changed = False
+    if owner_env and str(tg_id) == owner_env:
+        if not u.is_owner:
+            u.is_owner = True
+            changed = True
+    elif not owner_env and tg_id > 0:
+        any_owner = db.exec(select(User).where(User.is_owner == True)).first()
+        if not any_owner and not u.is_owner:
+            u.is_owner = True
+            changed = True
+    if changed:
+        db.add(u)
+        db.commit()
+        db.refresh(u)
 
 def current_user(
     x_init_data: Optional[str] = Header(None, alias="X-Init-Data"),
@@ -174,7 +190,6 @@ def current_user(
             )
             db.add(u); db.commit(); db.refresh(u)
         else:
-            # обновим профиль, если поменялся
             changed = False
             for k in ("username", "first_name", "photo_url"):
                 if info.get(k) and getattr(u, k) != info.get(k):
@@ -182,6 +197,8 @@ def current_user(
                     changed = True
             if changed:
                 db.add(u); db.commit(); db.refresh(u)
+
+        apply_owner_rules(db, u, tg_id)
         return u
 
     if x_device_id:
@@ -198,6 +215,15 @@ def current_user(
 
     raise HTTPException(401, "Открой через Telegram")
 
+def get_tz_offset(x_tz_offset: Optional[str] = Header(None, alias="X-TZ-Offset")) -> int:
+    try:
+        return int(float(x_tz_offset or 0))
+    except Exception:
+        return 0
+
+def local_shift(dt: datetime, tz_offset: int) -> datetime:
+    return dt + timedelta(minutes=tz_offset)
+
 def save_option(db: Session, user_id: int, category: str, value: str):
     v = (value or "").strip()
     if not v or v == "Другое":
@@ -213,8 +239,10 @@ def save_option(db: Session, user_id: int, category: str, value: str):
         db.add(CustomOption(user_id=user_id, category=category, value=v))
         db.commit()
 
-def session_out(s: TeaSession):
+def session_out(s: TeaSession, viewer: Optional[User] = None):
     dur = int((s.ended_at - s.started_at).total_seconds()) if s.ended_at else None
+    is_mine = bool(viewer and s.user_id == viewer.id)
+    is_owner = bool(viewer and viewer.is_owner)
     return {
         "id": s.id, "user_id": s.user_id, "tea_type": s.tea_type,
         "tea_name": s.tea_name, "vessel": s.vessel, "location": s.location,
@@ -223,9 +251,12 @@ def session_out(s: TeaSession):
         "notes": s.notes, "photo_url": s.photo_url, "is_public": s.is_public,
         "rating": s.rating, "brew_method": s.brew_method,
         "brew_temp": s.brew_temp, "brew_details": s.brew_details,
+        "is_mine": is_mine,
+        "can_delete": is_mine or is_owner,
+        "can_finish": is_mine and not s.ended_at,
     }
 
-def calc_stats(rows):
+def calc_stats(rows, tz_offset: int = 0):
     total = len(rows)
     if not total:
         return {
@@ -244,11 +275,12 @@ def calc_stats(rows):
     ratings = [s.rating for s in rows if s.rating is not None]
     by_hour, by_month, by_year = {}, {}, {}
     for s in rows:
-        h = f"{s.started_at.hour:02d}:00"
+        loc = local_shift(s.started_at, tz_offset)
+        h = f"{loc.hour:02d}:00"
         by_hour[h] = by_hour.get(h, 0) + 1
-        m = s.started_at.strftime("%Y-%m")
+        m = loc.strftime("%Y-%m")
         by_month[m] = by_month.get(m, 0) + 1
-        y = str(s.started_at.year)
+        y = str(loc.year)
         by_year[y] = by_year.get(y, 0) + 1
     return {
         "total": total,
@@ -262,7 +294,7 @@ def calc_stats(rows):
         "by_brew_method": cnt("brew_method"),
     }
 
-def build_summary(rows):
+def build_summary(rows, tz_offset: int = 0):
     total = len(rows)
     if not total:
         return None
@@ -290,7 +322,8 @@ def build_summary(rows):
     by_brew = cnt("brew_method")
     by_hour = {}
     for s in rows:
-        h = f"{s.started_at.hour:02d}:00"
+        loc = local_shift(s.started_at, tz_offset)
+        h = f"{loc.hour:02d}:00"
         by_hour[h] = by_hour.get(h, 0) + 1
     by_hour = dict(sorted(by_hour.items()))
     return {
@@ -318,17 +351,22 @@ def migrate_sqlite():
             return
         con = sqlite3.connect(path)
         cur = con.cursor()
+
+        cur.execute('PRAGMA table_info("user")')
+        ucols = {r[1] for r in cur.fetchall()}
+        if ucols and "is_owner" not in ucols:
+            cur.execute('ALTER TABLE "user" ADD COLUMN is_owner BOOLEAN DEFAULT 0')
+
         cur.execute("PRAGMA table_info(teasession)")
         cols = {r[1] for r in cur.fetchall()}
-        if not cols:
-            con.close()
-            return
-        for col, typ in [
-            ("rating", "INTEGER"), ("brew_method", "TEXT"),
-            ("brew_temp", "TEXT"), ("brew_details", "TEXT"),
-        ]:
-            if col not in cols:
-                cur.execute(f"ALTER TABLE teasession ADD COLUMN {col} {typ}")
+        if cols:
+            for col, typ in [
+                ("rating", "INTEGER"), ("brew_method", "TEXT"),
+                ("brew_temp", "TEXT"), ("brew_details", "TEXT"),
+            ]:
+                if col not in cols:
+                    cur.execute(f"ALTER TABLE teasession ADD COLUMN {col} {typ}")
+
         con.commit()
         con.close()
     except Exception as e:
@@ -345,6 +383,14 @@ def on_start():
 @app.get("/health")
 def health():
     return {"ok": True}
+
+@app.get("/api/me")
+def me(u: User = Depends(current_user)):
+    return {
+        "id": u.id, "telegram_id": u.telegram_id,
+        "username": u.username, "first_name": u.first_name,
+        "is_owner": u.is_owner,
+    }
 
 @app.post("/api/upload")
 async def upload_photo(file: UploadFile = File(...)):
@@ -381,7 +427,7 @@ def create_session(body: SessionCreate, u: User = Depends(current_user), db: Ses
         save_option(db, u.id, "location", body.location)
         if body.mood:
             save_option(db, u.id, "mood", body.mood)
-        return session_out(s)
+        return session_out(s, u)
     except Exception as e:
         print("CREATE SESSION ERROR:", e)
         raise HTTPException(500, detail=f"Ошибка базы данных: {e}")
@@ -414,13 +460,22 @@ def finish_session(
         if body.photo_url:
             s.photo_url = body.photo_url
     db.add(s); db.commit(); db.refresh(s)
-    return session_out(s)
+    return session_out(s, u)
 
 @app.delete("/api/sessions/{sid}")
 def delete_session(sid: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
     s = db.get(TeaSession, sid)
-    if not s or s.user_id != u.id:
+    if not s:
         raise HTTPException(404)
+    if s.user_id != u.id and not u.is_owner:
+        raise HTTPException(403, "Можно удалять только свои чаепития")
+    if s.photo_url and s.photo_url.startswith("/uploads/"):
+        p = os.path.join("uploads", os.path.basename(s.photo_url))
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except Exception:
+            pass
     db.delete(s); db.commit()
     return {"ok": True}
 
@@ -430,12 +485,16 @@ def my_sessions(u: User = Depends(current_user), db: Session = Depends(get_db)):
         select(TeaSession).where(TeaSession.user_id == u.id)
         .order_by(TeaSession.started_at.desc())
     ).all()
-    return [session_out(s) for s in rows]
+    return [session_out(s, u) for s in rows]
 
 @app.get("/api/stats/me")
-def my_stats(u: User = Depends(current_user), db: Session = Depends(get_db)):
+def my_stats(
+    u: User = Depends(current_user),
+    db: Session = Depends(get_db),
+    tz_offset: int = Depends(get_tz_offset),
+):
     rows = db.exec(select(TeaSession).where(TeaSession.user_id == u.id)).all()
-    return calc_stats(rows)
+    return calc_stats(rows, tz_offset)
 
 @app.get("/api/options")
 def my_options(u: User = Depends(current_user), db: Session = Depends(get_db)):
@@ -466,11 +525,43 @@ def list_users(q: Optional[str] = None, u: User = Depends(current_user), db: Ses
             "id": usr.id, "telegram_id": usr.telegram_id,
             "username": usr.username, "first_name": usr.first_name,
             "photo_url": usr.photo_url, "public_sessions": cnt,
+            "is_owner": usr.is_owner,
         })
     return res
 
+@app.delete("/api/users/{uid}")
+def delete_user(uid: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    if not u.is_owner:
+        raise HTTPException(403, "Только владелец может удалять пользователей")
+    if uid == u.id:
+        raise HTTPException(400, "Нельзя удалить самого себя")
+    usr = db.get(User, uid)
+    if not usr:
+        raise HTTPException(404)
+    sessions = db.exec(select(TeaSession).where(TeaSession.user_id == uid)).all()
+    for s in sessions:
+        if s.photo_url and s.photo_url.startswith("/uploads/"):
+            p = os.path.join("uploads", os.path.basename(s.photo_url))
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+        db.delete(s)
+    opts = db.exec(select(CustomOption).where(CustomOption.user_id == uid)).all()
+    for o in opts:
+        db.delete(o)
+    db.delete(usr)
+    db.commit()
+    return {"ok": True}
+
 @app.get("/api/users/{uid}")
-def user_profile(uid: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+def user_profile(
+    uid: int,
+    u: User = Depends(current_user),
+    db: Session = Depends(get_db),
+    tz_offset: int = Depends(get_tz_offset),
+):
     usr = db.get(User, uid)
     if not usr:
         raise HTTPException(404)
@@ -484,61 +575,80 @@ def user_profile(uid: int, u: User = Depends(current_user), db: Session = Depend
         "user": {
             "id": usr.id, "username": usr.username,
             "first_name": usr.first_name, "photo_url": usr.photo_url,
+            "is_owner": usr.is_owner,
         },
-        "sessions": [session_out(s) for s in rows],
-        "stats": calc_stats(rows),
+        "sessions": [session_out(s, u) for s in rows],
+        "stats": calc_stats(rows, tz_offset),
+        "viewer_is_owner": u.is_owner,
     }
 
-def _period_rows(db, user_id, year, month=None):
-    start = datetime(year, month or 1, 1)
+def _period_rows(db, user_id, year, month=None, tz_offset: int = 0):
+    local_start = datetime(year, month or 1, 1)
     if month:
-        end = datetime(year + 1, 1, 1) if month == 12 else datetime(year, month + 1, 1)
+        local_end = datetime(year + 1, 1, 1) if month == 12 else datetime(year, month + 1, 1)
     else:
-        end = datetime(year + 1, 1, 1)
+        local_end = datetime(year + 1, 1, 1)
+    utc_start = local_start - timedelta(minutes=tz_offset)
+    utc_end = local_end - timedelta(minutes=tz_offset)
     return db.exec(
         select(TeaSession).where(
             TeaSession.user_id == user_id,
-            TeaSession.started_at >= start,
-            TeaSession.started_at < end,
+            TeaSession.started_at >= utc_start,
+            TeaSession.started_at < utc_end,
         ).order_by(TeaSession.started_at.desc())
     ).all()
 
 @app.get("/api/summary/auto")
-def summary_auto(u: User = Depends(current_user), db: Session = Depends(get_db)):
-    now = datetime.utcnow()
-    tomorrow = now + timedelta(days=1)
+def summary_auto(
+    u: User = Depends(current_user),
+    db: Session = Depends(get_db),
+    tz_offset: int = Depends(get_tz_offset),
+):
+    now_utc = datetime.utcnow()
+    now_local = local_shift(now_utc, tz_offset)
+    tomorrow_local = now_local + timedelta(days=1)
     results = []
-    if tomorrow.month != now.month:
-        rows = _period_rows(db, u.id, now.year, now.month)
-        data = build_summary(rows)
+    if tomorrow_local.month != now_local.month:
+        rows = _period_rows(db, u.id, now_local.year, now_local.month, tz_offset)
+        data = build_summary(rows, tz_offset)
         if data:
             results.append({
-                "type": "month", "year": now.year, "month": now.month,
-                "title": f"Итоги {MONTHS_GEN[now.month]} {now.year}", "data": data,
+                "type": "month", "year": now_local.year, "month": now_local.month,
+                "title": f"Итоги {MONTHS_GEN[now_local.month]} {now_local.year}", "data": data,
             })
-    if tomorrow.year != now.year:
-        rows = _period_rows(db, u.id, now.year)
-        data = build_summary(rows)
+    if tomorrow_local.year != now_local.year:
+        rows = _period_rows(db, u.id, now_local.year, None, tz_offset)
+        data = build_summary(rows, tz_offset)
         if data:
             results.append({
-                "type": "year", "year": now.year,
-                "title": f"Итоги {now.year} года", "data": data,
+                "type": "year", "year": now_local.year,
+                "title": f"Итоги {now_local.year} года", "data": data,
             })
     return {"summaries": results}
 
 @app.get("/api/summary/month/{year}/{month}")
-def summary_month(year: int, month: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
-    rows = _period_rows(db, u.id, year, month)
-    data = build_summary(rows)
+def summary_month(
+    year: int, month: int,
+    u: User = Depends(current_user),
+    db: Session = Depends(get_db),
+    tz_offset: int = Depends(get_tz_offset),
+):
+    rows = _period_rows(db, u.id, year, month, tz_offset)
+    data = build_summary(rows, tz_offset)
     return {
         "type": "month", "year": year, "month": month,
         "title": f"Итоги {MONTHS_GEN[month]} {year}", "data": data,
     }
 
 @app.get("/api/summary/year/{year}")
-def summary_year(year: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
-    rows = _period_rows(db, u.id, year)
-    data = build_summary(rows)
+def summary_year(
+    year: int,
+    u: User = Depends(current_user),
+    db: Session = Depends(get_db),
+    tz_offset: int = Depends(get_tz_offset),
+):
+    rows = _period_rows(db, u.id, year, None, tz_offset)
+    data = build_summary(rows, tz_offset)
     return {
         "type": "year", "year": year,
         "title": f"Итоги {year} года", "data": data,
@@ -548,11 +658,31 @@ def summary_year(year: int, u: User = Depends(current_user), db: Session = Depen
 def index():
     return MINI_APP_HTML
 
-def bot_worker():
+def setup_bot_menu():
     token = os.getenv("BOT_TOKEN")
-    webapp_url = os.getenv("WEBAPP_URL", "")
+    webapp_url = (os.getenv("WEBAPP_URL") or "https://tea-diary.onrender.com").strip()
     if not token or token == "test":
         return
+    try:
+        httpx.post(
+            f"https://api.telegram.org/bot{token}/setChatMenuButton",
+            json={"menu_button": {"type": "web_app", "text": "🍵 Чайный дневник", "web_app": {"url": webapp_url}}},
+            timeout=10,
+        )
+        httpx.post(
+            f"https://api.telegram.org/bot{token}/setMyCommands",
+            json={"commands": [{"command": "start", "description": "Открыть чайный дневник"}]},
+            timeout=10,
+        )
+    except Exception as e:
+        print("BOT MENU SETUP ERROR:", e)
+
+def bot_worker():
+    token = os.getenv("BOT_TOKEN")
+    webapp_url = (os.getenv("WEBAPP_URL") or "https://tea-diary.onrender.com").strip()
+    if not token or token == "test":
+        return
+    setup_bot_menu()
     offset = 0
     while True:
         try:
@@ -575,7 +705,7 @@ def bot_worker():
                         f"https://api.telegram.org/bot{token}/sendMessage",
                         json={
                             "chat_id": chat_id,
-                            "text": "Нажми кнопку ниже, чтобы открыть дневник:",
+                            "text": "Нажми кнопку ниже, чтобы открыть чайный дневник 🍵",
                             "reply_markup": markup,
                         },
                     )
@@ -718,6 +848,10 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
     background: rgba(20, 35, 28, 0.92); color: var(--gold2); border: 1.5px solid rgba(232,184,75,.35);
     box-shadow: none;
   }
+  .btn.danger {
+    background: rgba(80, 20, 15, 0.92); color: #ff9c8f; border: 1.5px solid rgba(255,90,60,.5);
+    box-shadow: none;
+  }
   .btn.small { width: auto; padding: 9px 16px; font-size: 15px; margin-top: 8px; }
   .btn:disabled { opacity: .45; }
 
@@ -727,7 +861,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   .progress > div { height: 100%; background: linear-gradient(90deg, var(--red2), var(--gold2)); transition: width .25s; }
 
   .tabs {
-    position: fixed; bottom: 0; left: 0; right: 0;
+    position: fixed; bottom: 0; left: 0; right: 0; z-index: 500;
     display: flex; justify-content: center; gap: 6px;
     background: rgba(7, 11, 9, 0.96); backdrop-filter: blur(12px);
     border-top: 1px solid rgba(232,184,75,.22);
@@ -749,6 +883,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
     border: 1px solid rgba(232,184,75,.22);
     border-radius: 15px; padding: 13px; margin-bottom: 11px;
     box-shadow: 0 4px 14px rgba(0,0,0,.35);
+    cursor: pointer;
   }
   .item.active-session { border-color: var(--gold2); box-shadow: 0 0 0 1px rgba(232,184,75,.35), 0 8px 22px rgba(230,59,46,.2); }
   .item img { width: 100%; border-radius: 11px; margin-top: 9px; max-height: 230px; object-fit: cover; border: 1px solid rgba(232,184,75,.3); }
@@ -779,13 +914,32 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   .star.on { color: var(--gold2); text-shadow: 0 2px 14px rgba(232,184,75,.55); transform: scale(1.08); }
   .star:active { transform: scale(.92); }
 
+  .del-btn {
+    background: rgba(80, 20, 15, 0.8); color: #ff9c8f;
+    border: 1px solid rgba(255,90,60,.45);
+    border-radius: 10px; padding: 6px 10px; font-size: 14px; cursor: pointer;
+  }
+
   .modal {
     position: fixed; inset: 0; z-index: 1000;
-    background: rgba(4, 7, 6, 0.9); backdrop-filter: blur(8px);
+    background: rgba(4, 7, 6, 0.94); backdrop-filter: blur(8px);
     overflow-y: auto; padding: 20px 0 40px;
     display: none;
   }
   .modal.show { display: block; }
+
+  .fullscreen-page {
+    position: fixed; inset: 0; z-index: 900;
+    background: var(--bg);
+    background-image:
+      radial-gradient(circle at 15% 8%, rgba(230, 59, 46, 0.22), transparent 38%),
+      radial-gradient(circle at 85% 18%, rgba(232, 184, 75, 0.14), transparent 42%),
+      radial-gradient(circle at 50% 90%, rgba(56, 184, 138, 0.12), transparent 50%);
+    overflow-y: auto; padding: 16px 0 100px;
+    display: none;
+  }
+  .fullscreen-page.show { display: block; }
+
   .summary-hero {
     background: linear-gradient(135deg, #ff4b38, #8f180f);
     color: #fff6e3; padding: 26px 20px; text-align: center;
@@ -880,17 +1034,26 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<div id="profile_modal" class="wrap" style="display:none">
-  <div class="card">
-    <div class="row">
-      <div class="section-title" style="margin:0" id="prof_title"></div>
-      <button class="btn sec small" style="margin:0" onclick="closeProfile()">← Назад</button>
+<!-- Профиль другого пользователя (полноэкранное окно) -->
+<div id="profile_modal" class="fullscreen-page">
+  <div class="wrap">
+    <div class="card">
+      <div class="row">
+        <div class="section-title" style="margin:0" id="prof_title"></div>
+        <button class="btn sec small" style="margin:0" onclick="closeProfile()">← Назад</button>
+      </div>
+      <div id="profile_body" style="margin-top:10px"></div>
     </div>
-    <div id="profile_body" style="margin-top:10px"></div>
   </div>
 </div>
 
-<div id="finish_modal" class="modal">
+<!-- Просмотр чаепития (окно) -->
+<div id="detail_modal" class="modal" style="z-index:1100">
+  <div class="wrap" id="detail_content"></div>
+</div>
+
+<!-- Завершение чаепития -->
+<div id="finish_modal" class="modal" style="z-index:1200">
   <div class="wrap">
     <div class="card">
       <div class="row">
@@ -934,7 +1097,8 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<div id="summary_modal" class="modal">
+<!-- Итоги месяца / года -->
+<div id="summary_modal" class="modal" style="z-index:1300">
   <div class="wrap" id="summary_content"></div>
 </div>
 
@@ -978,8 +1142,24 @@ const headers = () => {
   const initData = getInitData();
   if (initData) h["X-Init-Data"] = initData;
   h["X-Device-Id"] = getDeviceId();
+  h["X-TZ-Offset"] = String(-new Date().getTimezoneOffset());
   return h;
 };
+
+let CURRENT_USER = { id: null, is_owner: false };
+let SESSIONS_CACHE = {};
+let profileUid = null;
+
+function cacheSessions(rows) {
+  if (Array.isArray(rows)) rows.forEach(s => { SESSIONS_CACHE[s.id] = s; });
+}
+
+async function loadMe() {
+  try {
+    const r = await fetch('/api/me', {headers: headers()});
+    if (r.ok) CURRENT_USER = await r.json();
+  } catch (e) {}
+}
 
 let OPTIONS = {tea_type:[], vessel:[], location:[], mood:[]};
 const BASE = {
@@ -1227,7 +1407,7 @@ async function nextStep(){
     if (!wiz.location) return alert('Выбери место');
     if (wiz.location === 'Другое' && !wiz.custom_location.trim()) return alert('Впиши своё место');
   }
-  if (wiz.step === 4 && wiz.mode === 'done') {
+  if (wiz.step === 4) {
     const sInput = document.getElementById('w_start');
     const eInput = document.getElementById('w_end');
     if (sInput) wiz.started_at = sInput.value || wiz.started_at;
@@ -1305,12 +1485,18 @@ async function nextStep(){
 }
 
 async function finishSession(id){
+  const session = SESSIONS_CACHE[id];
+  if (session && session.can_finish) {
+    openFinishModal(session);
+    return;
+  }
   const r = await fetch('/api/sessions/mine', { headers: headers() });
   if (!r.ok) return alert('Ошибка загрузки');
   const rows = await r.json();
-  const session = (Array.isArray(rows) ? rows : []).find(x => x.id === id);
-  if (!session) return;
-  openFinishModal(session);
+  cacheSessions(rows);
+  const found = (Array.isArray(rows) ? rows : []).find(x => x.id === id);
+  if (!found) return;
+  openFinishModal(found);
 }
 
 let finishState = {
@@ -1471,8 +1657,9 @@ function starsInline(rating){
 }
 
 function renderActiveCard(s){
+  const canFinish = s.can_finish !== false;
   return `
-    <div class="card item active-session" style="margin-bottom:14px">
+    <div class="card item active-session" style="margin-bottom:14px" onclick="openSessionDetail(${s.id})">
       <div class="row">
         <div>
           <div class="tea-name">⏳ ${esc(s.tea_name)}</div>
@@ -1480,7 +1667,7 @@ function renderActiveCard(s){
         </div>
         <div class="timer" id="timer_${s.id}">${fmtDur(liveElapsed(s.started_at))}</div>
       </div>
-      <button class="btn" onclick="finishSession(${s.id})">Завершить чаепитие</button>
+      ${canFinish ? `<button class="btn" onclick="event.stopPropagation(); finishSession(${s.id})">Завершить чаепитие</button>` : ''}
     </div>`;
 }
 
@@ -1490,17 +1677,19 @@ function sessionCard(s){
   if (s.brew_method) extra.push(s.brew_method + (s.brew_temp ? ` · ${s.brew_temp}` : ''));
   if (s.brew_details) extra.push(s.brew_details);
   return `
-    <div class="item">
+    <div class="item" onclick="openSessionDetail(${s.id})">
       <div class="row">
         <div class="tea-name">${esc(s.tea_name)}${starsInline(s.rating)}</div>
-        <span class="badge">${done ? fmtDur(s.duration_seconds) : '⏳ идёт'}</span>
+        <div style="display:flex; align-items:center; gap:6px">
+          <span class="badge">${done ? fmtDur(s.duration_seconds) : '⏳ идёт'}</span>
+          ${s.can_delete ? `<button class="del-btn" onclick="event.stopPropagation(); deleteSession(${s.id})" title="Удалить">🗑</button>` : ''}
+        </div>
       </div>
       <div class="muted" style="margin-top:4px">${esc(s.tea_type)} · ${esc(s.vessel)} · ${esc(s.location)}${s.mood ? ' · ' + esc(s.mood) : ''}</div>
       ${extra.length ? `<div class="muted" style="margin-top:2px">☕ ${esc(extra.join(' — '))}</div>` : ''}
       <div class="muted" style="margin-top:2px">${fmtTime(s.started_at)}${s.ended_at ? ' — ' + fmtTime(s.ended_at) : ''}</div>
       ${s.notes ? `<div style="margin-top:8px;font-size:15px;line-height:1.4">${esc(s.notes)}</div>` : ''}
       ${s.photo_url ? `<img src="${esc(s.photo_url)}">` : ''}
-      ${!done ? `<button class="btn small" onclick="finishSession(${s.id})">Завершить</button>` : ''}
     </div>`;
 }
 
@@ -1511,6 +1700,7 @@ async function loadAll(){
     if (r.ok) rows = await r.json();
   } catch (e) {}
   if (!Array.isArray(rows)) rows = [];
+  cacheSessions(rows);
   const active = rows.filter(x => !x.ended_at);
 
   document.getElementById('home_active').innerHTML = active.map(renderActiveCard).join('');
@@ -1586,33 +1776,105 @@ async function loadUsers(){
   if (!Array.isArray(users)) users = [];
   document.getElementById('users_list').innerHTML = users.length
     ? users.map(u => `
-        <div class="item row" onclick="openProfile(${u.id})" style="cursor:pointer">
-          <div>
-            <div class="tea-name">${esc(u.first_name || u.username || 'Чайник')}</div>
+        <div class="item row">
+          <div style="flex:1" onclick="openProfile(${u.id})">
+            <div class="tea-name">${esc(u.first_name || u.username || 'Чайник')}${u.is_owner ? ' 👑' : ''}</div>
             <div class="muted">@${esc(u.username || '—')}</div>
           </div>
-          <div class="muted">${u.public_sessions} 🍵 ›</div>
+          ${CURRENT_USER.is_owner ? `<button class="del-btn" onclick="event.stopPropagation(); deleteUser(${u.id}, '${esc((u.first_name || u.username || 'пользователя').replace(/'/g,"\\'"))}')" title="Удалить пользователя">🗑</button>` : ''}
+          <div class="muted" style="cursor:pointer" onclick="openProfile(${u.id})">${u.public_sessions} 🍵 ›</div>
         </div>`).join('')
     : '<div class="empty">Никого не нашёл</div>';
 }
 
 async function openProfile(uid){
+  profileUid = uid;
+  closeDetailModal();
   const r = await fetch(`/api/users/${uid}`, { headers: headers() });
   if (!r.ok) return alert('Не удалось открыть профиль');
   const p = await r.json();
-  document.getElementById('profile_modal').style.display = 'block';
-  document.getElementById('prof_title').textContent = p.user.first_name || p.user.username || 'Профиль';
+  cacheSessions(p.sessions);
+  const canDelUser = CURRENT_USER.is_owner;
+  const uname = p.user.first_name || p.user.username || 'Профиль';
+  document.getElementById('prof_title').textContent = uname;
   document.getElementById('profile_body').innerHTML = `
     <div class="stat-row"><span>Всего чаепитий</span><b>${p.stats.total}</b></div>
     <div class="stat-row"><span>Средняя длительность</span><b>${fmtDur(p.stats.avg_duration_seconds)}</b></div>
     ${p.stats.avg_rating != null ? `<div class="stat-row"><span>Средняя оценка</span><b>${p.stats.avg_rating.toFixed(1)} ★</b></div>` : ''}
+    ${canDelUser ? `<button class="btn danger" onclick="deleteUser(${p.user.id}, '${esc(uname.replace(/'/g,"\\'"))}')">🗑 Удалить пользователя</button>` : ''}
     <div class="divider"></div>
     ${p.sessions.length ? p.sessions.map(sessionCard).join('') : '<div class="empty">Нет публичных чаепитий</div>'}
   `;
+  document.getElementById('profile_modal').classList.add('show');
 }
 
 function closeProfile(){
-  document.getElementById('profile_modal').style.display = 'none';
+  document.getElementById('profile_modal').classList.remove('show');
+  profileUid = null;
+}
+
+async function deleteUser(uid, name){
+  if (!confirm(`Удалить пользователя «${name}» и все его чаепития?`)) return;
+  const r = await fetch(`/api/users/${uid}`, {method: 'DELETE', headers: headers()});
+  if (!r.ok) {
+    const txt = await r.text();
+    return alert('Не удалось удалить пользователя: ' + txt);
+  }
+  if (profileUid === uid) closeProfile();
+  loadUsers();
+  loadAll();
+}
+
+function openSessionDetail(id){
+  const s = SESSIONS_CACHE[id];
+  if (!s) return;
+  const brewLines = [];
+  if (s.brew_method) brewLines.push(`Способ: ${esc(s.brew_method)}`);
+  if (s.brew_temp) brewLines.push(`Температура: ${esc(s.brew_temp)}`);
+  if (s.brew_details) brewLines.push(`Детали: ${esc(s.brew_details)}`);
+
+  document.getElementById('detail_content').innerHTML = `
+    <div class="card">
+      <div class="row">
+        <div class="section-title" style="margin:0">Чаепитие</div>
+        <button class="btn sec small" style="margin:0" onclick="closeDetailModal()">← Назад</button>
+      </div>
+      <div class="tea-name" style="font-size:22px;margin-top:10px">${esc(s.tea_name)}</div>
+      <div class="muted">${esc(s.tea_type)} · ${esc(s.vessel)}</div>
+      <div class="stars" style="justify-content:flex-start;padding:10px 0 0">
+        ${[1,2,3,4,5].map(i => `<span class="star ${i <= (s.rating || 0) ? 'on' : ''}" style="font-size:26px;cursor:default">★</span>`).join('')}
+      </div>
+      ${s.photo_url ? `<img src="${esc(s.photo_url)}" style="width:100%;border-radius:14px;margin-top:12px;border:1px solid var(--line)">` : ''}
+      <div class="divider"></div>
+      <div class="stat-row"><span>Место</span><b>${esc(s.location || '—')}</b></div>
+      <div class="stat-row"><span>Настроение</span><b>${esc(s.mood || '—')}</b></div>
+      <div class="stat-row"><span>Начало</span><b>${fmtTime(s.started_at)}</b></div>
+      <div class="stat-row"><span>Конец</span><b>${s.ended_at ? fmtTime(s.ended_at) : '⏳ идёт'}</b></div>
+      <div class="stat-row"><span>Длительность</span><b>${s.ended_at ? fmtDur(s.duration_seconds) : '—'}</b></div>
+      ${brewLines.length ? `<div class="divider"></div><div class="muted">Заваривание</div><div style="margin-top:6px;line-height:1.5">${brewLines.join('<br>')}</div>` : ''}
+      ${s.notes ? `<div class="divider"></div><div class="muted">Мысли после чаепития</div><div style="margin-top:6px;font-size:16px;line-height:1.45">${esc(s.notes)}</div>` : ''}
+      ${s.can_finish ? `<button class="btn" onclick="closeDetailModal(); openFinishModal(SESSIONS_CACHE[${s.id}])">Завершить чаепитие</button>` : ''}
+      ${s.can_delete ? `<button class="btn danger" onclick="deleteSession(${s.id})">🗑 Удалить чаепитие</button>` : ''}
+    </div>
+  `;
+  document.getElementById('detail_modal').classList.add('show');
+}
+
+function closeDetailModal(){
+  document.getElementById('detail_modal').classList.remove('show');
+}
+
+async function deleteSession(id){
+  if (!confirm('Удалить это чаепитие?')) return;
+  const r = await fetch(`/api/sessions/${id}`, {method: 'DELETE', headers: headers()});
+  if (!r.ok) {
+    const txt = await r.text();
+    return alert('Не удалось удалить: ' + txt);
+  }
+  delete SESSIONS_CACHE[id];
+  closeDetailModal();
+  if (profileUid) openProfile(profileUid);
+  loadAll();
 }
 
 function renderSummaryCard(sum) {
@@ -1679,7 +1941,8 @@ async function checkAutoSummaries() {
 }
 
 function go(name){
-  document.getElementById('profile_modal').style.display = 'none';
+  document.getElementById('profile_modal').classList.remove('show');
+  closeDetailModal();
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
   document.getElementById('page-' + name).classList.add('active');
@@ -1691,6 +1954,7 @@ function go(name){
 }
 
 (async function init(){
+  await loadMe();
   await fetchOptions();
   await loadAll();
   checkAutoSummaries();

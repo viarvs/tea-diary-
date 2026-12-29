@@ -1207,9 +1207,6 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
       <div class="section-title" style="margin-top:0">Итоги периодов</div>
       <button class="btn sec" onclick="openMonthSummary()">📅 Итоги текущего месяца</button>
       <button class="btn sec" onclick="openYearSummary()">🏮 Итоги текущего года</button>
-      <div id="backup_button_wrap" style="display:none; margin-top:10px; text-align:center">
-        <button class="btn sec small" onclick="openBackupModal()">💾 Резервная копия</button>
-      </div>
     </div>
     <div id="stats_box"></div>
   </div>
@@ -1302,22 +1299,6 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   <div class="wrap" id="summary_content"></div>
 </div>
 
-<div id="backup_modal" class="modal" style="z-index:1400">
-  <div class="wrap">
-    <div class="card">
-      <div class="row">
-        <div class="section-title" style="margin:0">Резервная копия</div>
-        <button class="btn sec small" style="margin:0" onclick="closeBackupModal()">✕</button>
-      </div>
-      <div class="muted" style="margin-top:6px">Скачай все записи в JSON перед переездом на новую базу.</div>
-      <button class="btn sec" onclick="exportBackup()">⬇️ Скачать резервную копию</button>
-      <label>Импортировать из JSON</label>
-      <input type="file" accept=".json,application/json" onchange="importBackup(this)">
-      <div id="backup_status" class="muted" style="margin-top:8px"></div>
-    </div>
-  </div>
-</div>
-
 <div id="img_modal" class="img-modal" onclick="closeImage()">
   <button class="img-close" onclick="event.stopPropagation(); closeImage()">✕</button>
   <img id="img_modal_src" src="" onclick="event.stopPropagation()">
@@ -1380,8 +1361,6 @@ async function loadMe() {
     const r = await fetch('/api/me', {headers: headers()});
     if (r.ok) CURRENT_USER = await r.json();
   } catch (e) {}
-  const bw = document.getElementById('backup_button_wrap');
-  if (bw) bw.style.display = CURRENT_USER.is_owner ? 'block' : 'none';
 }
 
 let OPTIONS = {tea_type:[], vessel:[], location:[], mood:[]};
@@ -2250,13 +2229,6 @@ async function checkAutoSummaries() {
   } catch (e) {}
 }
 
-function openBackupModal() {
-  document.getElementById('backup_modal').classList.add('show');
-}
-function closeBackupModal() {
-  document.getElementById('backup_modal').classList.remove('show');
-}
-
 function openImage(url) {
   if (!url) return;
   document.getElementById('img_modal_src').src = url;
@@ -2265,45 +2237,6 @@ function openImage(url) {
 function closeImage() {
   document.getElementById('img_modal').classList.remove('show');
   document.getElementById('img_modal_src').src = '';
-}
-
-async function exportBackup() {
-  const r = await fetch('/api/backup/export', {headers: headers()});
-  if (!r.ok) { alert('Ошибка экспорта: ' + await r.text()); return; }
-  const data = await r.json();
-  if (!data.sessions.length && !data.users.length) {
-    if (!confirm('В базе нет записей. Скачать пустую копию?')) return;
-  }
-  const blob = new Blob([JSON.stringify(data)], {type: 'application/json'});
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  const date = new Date().toISOString().slice(0,10);
-  a.download = `tea-diary-backup-${date}.json`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-  document.getElementById('backup_status').textContent =
-    `Скачано: ${data.sessions.length} чаепитий, ${data.users.length} пользователей, ${Object.keys(data.photos).length} фото`;
-}
-
-async function importBackup(inp) {
-  const f = inp.files[0]; if (!f) return;
-  const text = await f.text();
-  let data;
-  try { data = JSON.parse(text); } catch (e) { alert('Некорректный JSON: ' + e.message); return; }
-  if (!confirm('Импортировать данные? Существующие записи не удалятся, дубликаты будут пропущены.')) return;
-  const r = await fetch('/api/backup/import', {
-    method: 'POST', headers: headers(), body: JSON.stringify(data)
-  });
-  if (!r.ok) { alert('Ошибка импорта: ' + await r.text()); return; }
-  const j = await r.json();
-  document.getElementById('backup_status').textContent =
-    `Импортировано: чаепитий ${j.sessions_imported}, пропущено дублей ${j.sessions_skipped}, пользователей ${j.users}, фото ${j.photos}`;
-  await loadMe();
-  await loadAll();
-  inp.value = '';
 }
 
 function go(name){
